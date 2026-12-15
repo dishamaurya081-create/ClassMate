@@ -28,9 +28,55 @@ import type {
 // Loaded from VITE_VAPID_PUBLIC_KEY env var.
 // The private key is NEVER here; it lives in server-side secrets only.
 // ---------------------------------------------------------------------------
-const VAPID_PUBLIC_KEY = import.meta.env.VITE_VAPID_PUBLIC_KEY || '';
+const VAPID_PUBLIC_KEY = (import.meta.env.VITE_VAPID_PUBLIC_KEY || '').trim();
 
 const SW_PATH = '/sw.js';
+
+/**
+ * Converts a Base64 URL-safe string to a Uint8Array (BufferSource)
+ * as required by PushManager.subscribe({ applicationServerKey }).
+ */
+export function urlBase64ToUint8Array(base64String: string): Uint8Array<ArrayBuffer> {
+  const trimmed = base64String.trim();
+  const padding = '='.repeat((4 - (trimmed.length % 4)) % 4);
+  const base64 = (trimmed + padding).replace(/-/g, '+').replace(/_/g, '/');
+  const rawData = atob(base64);
+  const buffer = new ArrayBuffer(rawData.length);
+  const outputArray = new Uint8Array(buffer);
+  for (let i = 0; i < rawData.length; i++) {
+    outputArray[i] = rawData.charCodeAt(i);
+  }
+  return outputArray;
+}
+
+/**
+ * Validates that a decoded VAPID public key is an uncompressed P-256 point (65 bytes, 0x04 prefix).
+ */
+export function isValidVapidPublicKey(base64String: string): boolean {
+  if (!base64String || !base64String.trim()) return false;
+  try {
+    const bytes = urlBase64ToUint8Array(base64String);
+    return bytes.length === 65 && bytes[0] === 0x04;
+  } catch {
+    return false;
+  }
+}
+
+function uint8ArraysEqual(a: Uint8Array, b: Uint8Array): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+function formatSafeEndpointHost(endpoint: string): string {
+  try {
+    return new URL(endpoint).origin;
+  } catch {
+    return 'unknown-origin';
+  }
+}
 
 // ---------------------------------------------------------------------------
 // Support checks
@@ -52,7 +98,7 @@ export function isWebPushSupported(): boolean {
  * Returns true if a VAPID public key has been configured.
  */
 export function isVapidConfigured(): boolean {
-  return Boolean(VAPID_PUBLIC_KEY && VAPID_PUBLIC_KEY.trim().length > 0);
+  return isValidVapidPublicKey(VAPID_PUBLIC_KEY);
 }
 
 // ---------------------------------------------------------------------------
@@ -88,9 +134,39 @@ export async function getServiceWorkerRegistration(): Promise<ServiceWorkerRegis
   }
   try {
     const registration = await navigator.serviceWorker.getRegistration(SW_PATH);
-    return registration ?? null;
+    if (registration) return registration;
+    return (await navigator.serviceWorker.getRegistration()) ?? null;
   } catch {
     return null;
+  }
+}
+
+/**
+ * Ensures the service worker is registered and active before PushManager calls.
+ */
+async function getReadyServiceWorkerRegistration(): Promise<ServiceWorkerRegistration | null> {
+  if (typeof window === 'undefined' || !('serviceWorker' in navigator)) {
+    return null;
+  }
+
+  let registration = await getServiceWorkerRegistration();
+  if (!registration) {
+    registration = await registerServiceWorker();
+  }
+  if (!registration) return null;
+
+  if (registration.active) {
+    return registration;
+  }
+
+  try {
+    const ready = await Promise.race([
+      navigator.serviceWorker.ready,
+      new Promise<null>((resolve) => setTimeout(() => resolve(null), 5000)),
+    ]);
+    return ready ?? registration;
+  } catch {
+    return registration;
   }
 }
 
@@ -151,32 +227,50 @@ export async function subscribeToWebPush(): Promise<PushSubscriptionResult> {
   if (!isVapidConfigured()) {
     return {
       success: false,
-      message: 'Push notifications are not yet configured (VAPID key missing). Please check back later.',
+      message: 'Push notifications are not yet configured (VAPID key missing or invalid). Please check back later.',
       subscription: null,
     };
   }
 
-  let registration = await getServiceWorkerRegistration();
-  if (!registration) {
-    registration = await registerServiceWorker();
-  }
+  const registration = await getReadyServiceWorkerRegistration();
   if (!registration) {
     return { success: false, message: 'Service worker could not be registered.', subscription: null };
   }
 
   try {
-    const subscription = await registration.pushManager.subscribe({
-      userVisibleOnly: true,
-      // Pass the VAPID public key as a string — browsers accept base64url strings directly.
-      applicationServerKey: VAPID_PUBLIC_KEY,
-    });
+    const applicationServerKey = urlBase64ToUint8Array(VAPID_PUBLIC_KEY);
+    let subscription = await registration.pushManager.getSubscription();
+
+    if (subscription) {
+      const existingKeyBuf = subscription.options?.applicationServerKey;
+      const keyMatches = existingKeyBuf
+        ? uint8ArraysEqual(new Uint8Array(existingKeyBuf), applicationServerKey)
+        : true;
+
+      if (!keyMatches) {
+        console.info('ClassMate: Existing push subscription uses a different VAPID key; refreshing.');
+        await subscription.unsubscribe();
+        subscription = null;
+      }
+    }
+
+    if (!subscription) {
+      subscription = await registration.pushManager.subscribe({
+        userVisibleOnly: true,
+        applicationServerKey,
+      });
+      console.info(
+        'ClassMate: Created push subscription for origin:',
+        formatSafeEndpointHost(subscription.endpoint)
+      );
+    }
 
     const serialized = serializePushSubscription(subscription);
     if (!serialized) {
       return { success: false, message: 'Failed to read push subscription keys.', subscription: null };
     }
 
-    return { success: true, message: 'Push subscription created successfully.', subscription: serialized };
+    return { success: true, message: 'Push subscription ready.', subscription: serialized };
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : 'Unknown error';
     console.warn('ClassMate: Push subscription failed:', err);
@@ -216,7 +310,7 @@ export async function unsubscribeFromWebPush(): Promise<{ success: boolean; mess
 export async function getCurrentPushSubscription(): Promise<SerializedPushSubscription | null> {
   if (!isWebPushSupported()) return null;
 
-  const registration = await getServiceWorkerRegistration();
+  const registration = await getReadyServiceWorkerRegistration();
   if (!registration) return null;
 
   try {
@@ -302,11 +396,12 @@ export async function getPushSubscriptionFromSupabase(
 }
 
 /**
- * Deletes all push subscriptions for the user from Supabase.
- * Called when the user explicitly disables push notifications.
+ * Deletes the push subscription for the user from Supabase.
+ * When endpoint is provided, removes only that device's subscription.
  */
 export async function deletePushSubscriptionFromSupabase(
-  userId: string
+  userId: string,
+  endpoint?: string
 ): Promise<{ success: boolean; message: string }> {
   if (!isSupabaseConfigured) {
     return { success: false, message: 'Supabase is not configured.' };
@@ -316,10 +411,16 @@ export async function deletePushSubscriptionFromSupabase(
   }
 
   try {
-    const { error } = await supabase
+    let query = supabase
       .from('push_subscriptions')
       .delete()
       .eq('user_id', userId);
+
+    if (endpoint) {
+      query = query.eq('endpoint', endpoint);
+    }
+
+    const { error } = await query;
 
     if (error) {
       console.warn('ClassMate: deletePushSubscription error:', error.message);
@@ -330,6 +431,62 @@ export async function deletePushSubscriptionFromSupabase(
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : 'Unknown error';
     return { success: false, message: `Supabase error: ${msg}` };
+  }
+}
+
+/**
+ * Restores/syncs the browser's active PushSubscription to Supabase for the currently
+ * authenticated user. Does NOT prompt for permission or overwrite valid subscriptions.
+ */
+export async function syncExistingPushSubscriptionToSupabase(
+  userId: string
+): Promise<{ synced: boolean; reason: string }> {
+  if (!isSupabaseConfigured || !userId || !isValidUuid(userId)) {
+    return { synced: false, reason: 'not_configured_or_invalid_user' };
+  }
+  if (!isWebPushSupported() || Notification.permission !== 'granted' || !isVapidConfigured()) {
+    return { synced: false, reason: 'push_not_ready' };
+  }
+
+  const registration = await getReadyServiceWorkerRegistration();
+  if (!registration) {
+    return { synced: false, reason: 'no_sw_registration' };
+  }
+
+  try {
+    const browserSub = await registration.pushManager.getSubscription();
+    if (!browserSub) {
+      return { synced: false, reason: 'no_browser_subscription' };
+    }
+
+    const expectedKey = urlBase64ToUint8Array(VAPID_PUBLIC_KEY);
+    const existingKeyBuf = browserSub.options?.applicationServerKey;
+    if (existingKeyBuf && !uint8ArraysEqual(new Uint8Array(existingKeyBuf), expectedKey)) {
+      console.warn('ClassMate: Browser push subscription VAPID key mismatch detected during sync.');
+      return { synced: false, reason: 'vapid_key_mismatch' };
+    }
+
+    const serialized = serializePushSubscription(browserSub);
+    if (!serialized) {
+      return { synced: false, reason: 'invalid_browser_subscription' };
+    }
+
+    const saveResult = await savePushSubscriptionToSupabase(userId, serialized);
+    if (saveResult.success) {
+      console.info(
+        'ClassMate: Synced existing push subscription for user',
+        userId.slice(0, 8),
+        'origin:',
+        formatSafeEndpointHost(serialized.endpoint)
+      );
+      return { synced: true, reason: 'synced' };
+    }
+
+    return { synced: false, reason: saveResult.message };
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : 'Unknown error';
+    console.warn('ClassMate: Failed to sync existing push subscription:', msg);
+    return { synced: false, reason: msg };
   }
 }
 
@@ -350,5 +507,143 @@ export async function getPushSubscriptionStatus(): Promise<PushSubscriptionStatu
 
   const sub = await getCurrentPushSubscription();
   return sub ? 'subscribed' : 'not_subscribed';
+}
+
+// ---------------------------------------------------------------------------
+// Admin Notification Diagnostics & Safe Test Push
+// ---------------------------------------------------------------------------
+
+export interface PushNotificationDiagnostics {
+  serviceWorkerStatus: 'unsupported' | 'not_registered' | 'installing' | 'waiting' | 'active';
+  lastSubscriptionUpdatedAt: string | null;
+  lastDeliveryStatus: 'pending' | 'sent' | 'failed' | null;
+  lastDeliveryAt: string | null;
+  latestDeliveryError: string | null;
+  latestDeliveryErrorAt: string | null;
+}
+
+/**
+ * Fetches safe, user-scoped diagnostic information via RLS (no service-role key).
+ */
+export async function getPushNotificationDiagnostics(
+  userId: string
+): Promise<PushNotificationDiagnostics> {
+  let serviceWorkerStatus: PushNotificationDiagnostics['serviceWorkerStatus'] = 'unsupported';
+  if (typeof window !== 'undefined' && 'serviceWorker' in navigator) {
+    const reg = await getServiceWorkerRegistration();
+    if (!reg) {
+      serviceWorkerStatus = 'not_registered';
+    } else if (reg.active) {
+      serviceWorkerStatus = 'active';
+    } else if (reg.waiting) {
+      serviceWorkerStatus = 'waiting';
+    } else if (reg.installing) {
+      serviceWorkerStatus = 'installing';
+    } else {
+      serviceWorkerStatus = 'not_registered';
+    }
+  }
+
+  let lastSubscriptionUpdatedAt: string | null = null;
+  let lastDeliveryStatus: PushNotificationDiagnostics['lastDeliveryStatus'] = null;
+  let lastDeliveryAt: string | null = null;
+  let latestDeliveryError: string | null = null;
+  let latestDeliveryErrorAt: string | null = null;
+
+  if (isSupabaseConfigured && userId && isValidUuid(userId)) {
+    try {
+      const [subRes, latestDeliveryRes, latestErrorRes] = await Promise.all([
+        supabase
+          .from('push_subscriptions')
+          .select('updated_at')
+          .eq('user_id', userId)
+          .order('updated_at', { ascending: false })
+          .limit(1)
+          .maybeSingle(),
+        supabase
+          .from('notification_deliveries')
+          .select('status, sent_at, claimed_at')
+          .eq('user_id', userId)
+          .order('claimed_at', { ascending: false })
+          .limit(1)
+          .maybeSingle(),
+        supabase
+          .from('notification_deliveries')
+          .select('error, claimed_at')
+          .eq('user_id', userId)
+          .eq('status', 'failed')
+          .not('error', 'is', null)
+          .order('claimed_at', { ascending: false })
+          .limit(1)
+          .maybeSingle(),
+      ]);
+
+      if (!subRes.error && subRes.data) {
+        lastSubscriptionUpdatedAt = subRes.data.updated_at;
+      }
+      if (!latestDeliveryRes.error && latestDeliveryRes.data) {
+        lastDeliveryStatus = latestDeliveryRes.data.status;
+        lastDeliveryAt = latestDeliveryRes.data.sent_at || latestDeliveryRes.data.claimed_at;
+      }
+      if (!latestErrorRes.error && latestErrorRes.data) {
+        latestDeliveryError = latestErrorRes.data.error;
+        latestDeliveryErrorAt = latestErrorRes.data.claimed_at;
+      }
+    } catch (err) {
+      console.warn('ClassMate: Failed to load push diagnostics:', err);
+    }
+  }
+
+  return {
+    serviceWorkerStatus,
+    lastSubscriptionUpdatedAt,
+    lastDeliveryStatus,
+    lastDeliveryAt,
+    latestDeliveryError,
+    latestDeliveryErrorAt,
+  };
+}
+
+/**
+ * Triggers a real Web Push test notification for the currently authenticated user
+ * via the existing send-push-notification Edge Function.
+ * Does not modify class schedules or create class-reminder delivery records.
+ */
+export async function sendTestPushNotification(): Promise<{
+  success: boolean;
+  message: string;
+}> {
+  if (!isSupabaseConfigured) {
+    return { success: false, message: 'Supabase is not configured.' };
+  }
+
+  try {
+    const { data, error } = await supabase.functions.invoke('send-push-notification', {
+      body: { mode: 'test_push' },
+    });
+
+    if (error) {
+      return { success: false, message: error.message || 'Failed to invoke test push.' };
+    }
+
+    const sent = Number(data?.sent ?? 0);
+    const expired = Number(data?.expired ?? 0);
+    const errors: string[] = Array.isArray(data?.errors) ? data.errors : [];
+
+    if (sent > 0) {
+      return {
+        success: true,
+        message: `Test push accepted by push service for ${sent} device(s).${expired > 0 ? ` (${expired} expired subscription removed)` : ''}`,
+      };
+    }
+
+    return {
+      success: false,
+      message: errors[0] || data?.message || 'No active push subscriptions found for your account.',
+    };
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : 'Unknown error';
+    return { success: false, message: `Test push failed: ${msg}` };
+  }
 }
 

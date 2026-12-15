@@ -14,10 +14,14 @@ import {
   isVapidConfigured,
   registerServiceWorker,
   getPushSubscriptionStatus,
+  getCurrentPushSubscription,
   subscribeToWebPush,
   unsubscribeFromWebPush,
   savePushSubscriptionToSupabase,
   deletePushSubscriptionFromSupabase,
+  getPushNotificationDiagnostics,
+  sendTestPushNotification,
+  type PushNotificationDiagnostics,
 } from '../services/pushSubscriptionService';
 import type { PushSubscriptionStatus } from '../types/webPush';
 import { useAuth } from '../context/useAuth';
@@ -44,6 +48,7 @@ interface SettingsProps {
   pwaPlatform?: PWAInstallPlatform;
   pwaOnInstall?: () => void;
   pwaOnOpenGuide?: () => void;
+  isAdmin?: boolean;
 }
 
 // Small helper: renders the coloured pill that shows browser permission status
@@ -92,6 +97,7 @@ export const Settings: React.FC<SettingsProps> = ({
   pwaPlatform = 'other',
   pwaOnInstall,
   pwaOnOpenGuide,
+  isAdmin = false,
 }) => {
   const { user, signOut } = useAuth();
   const [isSaving, setIsSaving] = useState(false);
@@ -115,6 +121,26 @@ export const Settings: React.FC<SettingsProps> = ({
     message: string;
   } | null>(null);
 
+  // Admin-only notification diagnostics state
+  const [diagnostics, setDiagnostics] = useState<PushNotificationDiagnostics | null>(null);
+  const [isLoadingDiagnostics, setIsLoadingDiagnostics] = useState(false);
+  const [isSendingTestPush, setIsSendingTestPush] = useState(false);
+  const [testPushResult, setTestPushResult] = useState<{
+    type: 'success' | 'error';
+    message: string;
+  } | null>(null);
+
+  const loadDiagnostics = React.useCallback(async () => {
+    if (!isAdmin || !user?.id) return;
+    setIsLoadingDiagnostics(true);
+    try {
+      const diag = await getPushNotificationDiagnostics(user.id);
+      setDiagnostics(diag);
+    } finally {
+      setIsLoadingDiagnostics(false);
+    }
+  }, [isAdmin, user?.id]);
+
   // On mount: eagerly register SW and asynchronously read current push subscription status
   React.useEffect(() => {
     if (!isWebPushSupported()) return;
@@ -122,6 +148,19 @@ export const Settings: React.FC<SettingsProps> = ({
     registerServiceWorker().catch(() => {/* silent */});
     getPushSubscriptionStatus().then(setPushStatus).catch(() => setPushStatus('error'));
   }, []);
+
+  React.useEffect(() => {
+    if (!isAdmin || !user?.id) return;
+    let active = true;
+    getPushNotificationDiagnostics(user.id)
+      .then((diag) => {
+        if (active) setDiagnostics(diag);
+      })
+      .catch(() => {/* silent */});
+    return () => {
+      active = false;
+    };
+  }, [isAdmin, user?.id]);
 
   const notifEvaluation = useMemo(() => {
     if (!classes || classes.length === 0) return null;
@@ -154,6 +193,9 @@ export const Settings: React.FC<SettingsProps> = ({
         if (saveResult.success) {
           setPushStatus('subscribed');
           setPushFeedback({ type: 'success', message: 'Push notifications enabled on this device.' });
+          if (isAdmin) {
+            loadDiagnostics().catch(() => {/* silent */});
+          }
         } else {
           setPushStatus('not_subscribed');
           setPushFeedback({ type: 'warning', message: saveResult.message });
@@ -176,14 +218,34 @@ export const Settings: React.FC<SettingsProps> = ({
     setIsPushLoading(true);
     setPushFeedback(null);
     try {
+      const currentSub = await getCurrentPushSubscription();
       await unsubscribeFromWebPush();
-      await deletePushSubscriptionFromSupabase(user.id);
+      await deletePushSubscriptionFromSupabase(user.id, currentSub?.endpoint);
       setPushStatus('not_subscribed');
       setPushFeedback({ type: 'success', message: 'Push notifications disabled on this device.' });
+      if (isAdmin) {
+        loadDiagnostics().catch(() => {/* silent */});
+      }
     } catch {
       setPushFeedback({ type: 'error', message: 'Could not fully disable push notifications.' });
     } finally {
       setIsPushLoading(false);
+    }
+  };
+
+  const handleSendTestPush = async () => {
+    if (!isAdmin || !user) return;
+    setIsSendingTestPush(true);
+    setTestPushResult(null);
+    try {
+      const res = await sendTestPushNotification();
+      setTestPushResult({
+        type: res.success ? 'success' : 'error',
+        message: res.message,
+      });
+      await loadDiagnostics();
+    } finally {
+      setIsSendingTestPush(false);
     }
   };
 
@@ -792,6 +854,83 @@ export const Settings: React.FC<SettingsProps> = ({
           </>
         )}
       </div>
+
+      {/* Admin-Only Notification Diagnostics Card */}
+      {isAdmin && (
+        <div className="settings-card">
+          <h3 className="settings-card-title">
+            <BellIcon size={18} />
+            <span>Admin Notification Diagnostics</span>
+          </h3>
+          <p style={{ fontSize: '0.85rem', color: 'var(--text-secondary)', marginBottom: '1rem' }}>
+            Diagnostic status for your current browser and authenticated admin account.
+          </p>
+
+          <div style={{ display: 'grid', gap: '0.5rem', fontSize: '0.85rem', marginBottom: '1rem' }}>
+            <div><strong>Browser Permission:</strong> {permissionState}</div>
+            <div><strong>Service Worker:</strong> {diagnostics?.serviceWorkerStatus ?? 'checking...'}</div>
+            <div><strong>Push Subscription:</strong> {pushStatus}</div>
+            <div>
+              <strong>Last Subscription Update:</strong>{' '}
+              {diagnostics?.lastSubscriptionUpdatedAt
+                ? new Date(diagnostics.lastSubscriptionUpdatedAt).toLocaleString()
+                : 'None recorded'}
+            </div>
+            <div>
+              <strong>Configuration:</strong>{' '}
+              VAPID {isVapidConfigured() ? 'configured' : 'missing'} · Reminders{' '}
+              {settings.remindersEnabled ? `enabled (${settings.remindMinutesBefore}m before)` : 'disabled'}
+            </div>
+            <div>
+              <strong>Last Delivery Status:</strong>{' '}
+              {diagnostics?.lastDeliveryStatus
+                ? `${diagnostics.lastDeliveryStatus}${diagnostics.lastDeliveryAt ? ` (${new Date(diagnostics.lastDeliveryAt).toLocaleString()})` : ''}`
+                : 'No deliveries recorded'}
+            </div>
+            <div>
+              <strong>Latest Delivery Error:</strong>{' '}
+              {diagnostics?.latestDeliveryError
+                ? `${diagnostics.latestDeliveryError}${diagnostics.latestDeliveryErrorAt ? ` (${new Date(diagnostics.latestDeliveryErrorAt).toLocaleString()})` : ''}`
+                : 'None'}
+            </div>
+          </div>
+
+          <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
+            <button
+              id="btn-admin-test-push"
+              type="button"
+              className="btn btn-primary btn-sm"
+              onClick={handleSendTestPush}
+              disabled={isSendingTestPush || pushStatus !== 'subscribed'}
+            >
+              <BellIcon size={14} />
+              <span>{isSendingTestPush ? 'Sending Test Push…' : 'Send Test Push'}</span>
+            </button>
+
+            <button
+              id="btn-admin-refresh-diagnostics"
+              type="button"
+              className="btn btn-secondary btn-sm"
+              onClick={() => loadDiagnostics()}
+              disabled={isLoadingDiagnostics}
+            >
+              <RotateCcwIcon size={14} />
+              <span>{isLoadingDiagnostics ? 'Refreshing…' : 'Refresh Diagnostics'}</span>
+            </button>
+          </div>
+
+          {testPushResult && (
+            <div
+              className={`notif-test-feedback ${
+                testPushResult.type === 'success' ? 'notif-notice-success' : 'notif-notice-error'
+              }`}
+              style={{ marginTop: '0.75rem' }}
+            >
+              {testPushResult.message}
+            </div>
+          )}
+        </div>
+      )}
 
       {/* Data Management & Timetable Reset Card */}
       <div className="settings-card">

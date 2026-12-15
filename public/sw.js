@@ -40,18 +40,28 @@ self.addEventListener('push', (event) => {
 
   if (event.data) {
     try {
-      data = event.data.json();
+      const parsed = event.data.json();
+      if (parsed && typeof parsed === 'object') {
+        data = parsed;
+      } else if (parsed != null) {
+        data = { body: String(parsed) };
+      }
     } catch {
-      data = { body: event.data.text() };
+      try {
+        data = { body: event.data.text() };
+      } catch {
+        data = {};
+      }
     }
   }
 
   const title = data.title || 'ClassMate';
   const options = {
     body: data.body || 'You have a new reminder from ClassMate.',
-    icon: '/favicon.svg',
-    badge: '/favicon.svg',
-    tag: data.tag || 'classmate-push',
+    icon: '/pwa-192x192.png',
+    badge: '/pwa-192x192.png',
+    tag: data.tag || `classmate-push-${Date.now()}`,
+    renotify: Boolean(data.tag),
     data: {
       url: data.url || '/',
     },
@@ -59,7 +69,9 @@ self.addEventListener('push', (event) => {
   };
 
   event.waitUntil(
-    self.registration.showNotification(title, options)
+    self.registration.showNotification(title, options).catch((err) => {
+      console.error('[ClassMate SW] showNotification failed:', err);
+    })
   );
 });
 
@@ -69,17 +81,24 @@ self.addEventListener('push', (event) => {
 self.addEventListener('notificationclick', (event) => {
   event.notification.close();
 
-  const targetUrl = (event.notification.data && event.notification.data.url)
-    ? new URL(event.notification.data.url, CLASSMATE_APP_URL).href
-    : CLASSMATE_APP_URL;
+  const rawUrl = (event.notification.data && event.notification.data.url) || '/';
+  const targetUrl = new URL(rawUrl, CLASSMATE_APP_URL).href;
+  const targetOrigin = new URL(targetUrl).origin;
 
   event.waitUntil(
     self.clients
       .matchAll({ type: 'window', includeUncontrolled: true })
-      .then((clientList) => {
+      .then(async (clientList) => {
         for (const client of clientList) {
-          if (client.url === targetUrl && 'focus' in client) {
-            return client.focus();
+          try {
+            if (new URL(client.url).origin === targetOrigin && 'focus' in client) {
+              if (client.url !== targetUrl && 'navigate' in client) {
+                await client.navigate(targetUrl);
+              }
+              return client.focus();
+            }
+          } catch {
+            // Ignore malformed client URLs
           }
         }
         if (self.clients.openWindow) {

@@ -64,16 +64,152 @@ import type {
   ClassSuspensionRow,
 } from "./types.ts";
 
+const CORS_HEADERS: Record<string, string> = {
+  "Access-Control-Allow-Origin": "*",
+  "Access-Control-Allow-Headers": "authorization, x-client-info, apikey, content-type, x-scheduler-token",
+  "Access-Control-Allow-Methods": "POST, OPTIONS",
+};
+
+function jsonResponse(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { ...CORS_HEADERS, "Content-Type": "application/json" },
+  });
+}
+
+function getSafeEndpointOrigin(endpoint: string): string {
+  try {
+    return new URL(endpoint).origin;
+  } catch {
+    return "invalid-origin";
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Deno.serve — Edge Function entry point
 // ---------------------------------------------------------------------------
 Deno.serve(async (req: Request) => {
+  // ── CORS preflight ──────────────────────────────────────────────────────
+  if (req.method === "OPTIONS") {
+    return new Response("ok", { status: 200, headers: CORS_HEADERS });
+  }
+
   // ── Method guard ────────────────────────────────────────────────────────
   if (req.method !== "POST") {
-    return new Response(JSON.stringify({ error: "Method not allowed" }), {
-      status: 405,
-      headers: { "Content-Type": "application/json" },
+    return jsonResponse({ error: "Method not allowed" }, 405);
+  }
+
+  // Check if this is an authenticated user-triggered test_push request
+  const providedToken = req.headers.get("x-scheduler-token") ?? "";
+  const authHeader = req.headers.get("authorization") ?? "";
+  let requestBody: Record<string, unknown> = {};
+  try {
+    const rawText = await req.text();
+    if (rawText) {
+      requestBody = JSON.parse(rawText) as Record<string, unknown>;
+    }
+  } catch {
+    // Empty or non-JSON body is fine for scheduler invocations
+  }
+
+  const supabaseUrl = Deno.env.get("SUPABASE_URL") ?? "";
+  const serviceRoleKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") ?? "";
+  const vapidPublicKey = Deno.env.get("VAPID_PUBLIC_KEY") ?? "";
+  const vapidPrivateKey = Deno.env.get("VAPID_PRIVATE_KEY") ?? "";
+  const vapidSubject = Deno.env.get("VAPID_SUBJECT") ?? "";
+
+  if (!providedToken && requestBody?.mode === "test_push") {
+    if (!authHeader.startsWith("Bearer ")) {
+      return jsonResponse({ error: "Unauthorized: missing bearer token" }, 401);
+    }
+    if (!supabaseUrl || !serviceRoleKey || !vapidPublicKey || !vapidPrivateKey || !vapidSubject) {
+      return jsonResponse({ error: "Server misconfiguration: missing push secrets" }, 500);
+    }
+
+    const jwt = authHeader.slice("Bearer ".length).trim();
+    const supabaseAdmin = createClient(supabaseUrl, serviceRoleKey, {
+      auth: { persistSession: false },
     });
+
+    const { data: userData, error: userErr } = await supabaseAdmin.auth.getUser(jwt);
+    if (userErr || !userData?.user) {
+      return jsonResponse({ error: "Unauthorized: invalid user session" }, 401);
+    }
+
+    const authUser = userData.user;
+    const normalizedEmail = (authUser.email ?? "").trim().toLowerCase();
+    const isPrimary = normalizedEmail === "dishamaurya081@gmail.com";
+
+    let isAdmin = isPrimary;
+    if (!isAdmin) {
+      const [{ data: adminRow }, { data: profileRow }] = await Promise.all([
+        supabaseAdmin.from("admin_users").select("id").eq("user_id", authUser.id).maybeSingle(),
+        supabaseAdmin.from("profiles").select("is_creator").eq("id", authUser.id).maybeSingle(),
+      ]);
+      isAdmin = Boolean(adminRow || profileRow?.is_creator);
+    }
+
+    if (!isAdmin) {
+      return jsonResponse({ error: "Forbidden: admin privileges required for test push" }, 403);
+    }
+
+    const { data: subs, error: subErr } = await supabaseAdmin
+      .from("push_subscriptions")
+      .select("id, user_id, endpoint, subscription_json")
+      .eq("user_id", authUser.id);
+
+    if (subErr) {
+      console.error("[send-push-notification] Test push subscription fetch failed:", subErr.message);
+      return jsonResponse({ error: `Subscription fetch failed: ${subErr.message}` }, 500);
+    }
+
+    if (!subs || subs.length === 0) {
+      return jsonResponse({
+        sent: 0,
+        expired: 0,
+        errors: ["No active push subscriptions found for your account."],
+      });
+    }
+
+    let sent = 0;
+    let expired = 0;
+    const errors: string[] = [];
+    const payload = {
+      title: "ClassMate — Test Notification",
+      body: "Push notifications are working on this device.",
+      url: "/",
+      tag: `classmate-test-${Date.now()}`,
+    };
+
+    for (const sub of (subs as PushSubscriptionRow[])) {
+      if (!sub.subscription_json?.endpoint || !sub.subscription_json?.keys) {
+        errors.push(`Invalid subscription JSON for sub ${sub.id}`);
+        continue;
+      }
+
+      const pushResult = await sendWebPush(
+        sub.subscription_json,
+        payload,
+        vapidPublicKey,
+        vapidPrivateKey,
+        vapidSubject
+      );
+
+      if (pushResult.status === "sent") {
+        sent++;
+        console.log(
+          `[send-push-notification] Test push sent to admin ${authUser.id.slice(0, 8)}... origin=${getSafeEndpointOrigin(sub.endpoint)}`
+        );
+      } else if (pushResult.status === "expired") {
+        expired++;
+        await supabaseAdmin.from("push_subscriptions").delete().eq("id", sub.id);
+        errors.push("Push subscription expired (HTTP 410/404) — removed stale subscription.");
+      } else {
+        errors.push(pushResult.message);
+      }
+    }
+
+    return jsonResponse({ sent, expired, errors });
   }
 
   // ── CORRECTION 2: Scheduler authentication ──────────────────────────────
@@ -86,15 +222,11 @@ Deno.serve(async (req: Request) => {
   //  We use a constant-time comparison to prevent timing attacks.
   //
   const schedulerSecret = Deno.env.get("SCHEDULER_SECRET") ?? "";
-  const providedToken   = req.headers.get("x-scheduler-token") ?? "";
 
   if (!schedulerSecret) {
     // Edge Function is misconfigured — fail closed, never open.
     console.error("[send-push-notification] SCHEDULER_SECRET is not configured.");
-    return new Response(
-      JSON.stringify({ error: "Server misconfiguration: missing SCHEDULER_SECRET" }),
-      { status: 500, headers: { "Content-Type": "application/json" } },
-    );
+    return jsonResponse({ error: "Server misconfiguration: missing SCHEDULER_SECRET" }, 500);
   }
 
   // Constant-time comparison using crypto.subtle to resist timing attacks
@@ -131,12 +263,6 @@ Deno.serve(async (req: Request) => {
   }
 
   // ── Load remaining secrets (only after auth succeeds) ───────────────────
-  const supabaseUrl     = Deno.env.get("SUPABASE_URL") ?? "";
-  const serviceRoleKey  = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") ?? "";
-  const vapidPublicKey  = Deno.env.get("VAPID_PUBLIC_KEY") ?? "";
-  const vapidPrivateKey = Deno.env.get("VAPID_PRIVATE_KEY") ?? "";
-  const vapidSubject    = Deno.env.get("VAPID_SUBJECT") ?? "";
-
   const missingSecrets: string[] = [];
   if (!supabaseUrl)      missingSecrets.push("SUPABASE_URL");
   if (!serviceRoleKey)   missingSecrets.push("SUPABASE_SERVICE_ROLE_KEY");
@@ -240,6 +366,13 @@ Deno.serve(async (req: Request) => {
       .or(`end_date.gte.${todayDate},and(end_date.is.null,start_date.gte.${todayDate})`),
   ]);
 
+  if (eventsResult.error) {
+    console.error("[send-push-notification] Failed to fetch official_events:", eventsResult.error.message);
+  }
+  if (suspensionsResult.error) {
+    console.error("[send-push-notification] Failed to fetch class_suspensions:", suspensionsResult.error.message);
+  }
+
   const activeEvents = (eventsResult.data ?? []) as OfficialEventRow[];
   const activeSuspensions = (suspensionsResult.data ?? []) as ClassSuspensionRow[];
 
@@ -340,7 +473,7 @@ Deno.serve(async (req: Request) => {
             // A record already exists: inspect its state
             const { data: existingRecord, error: fetchError } = await supabase
               .from("notification_deliveries")
-              .select("id, status, claimed_at")
+              .select("id, status, claimed_at, error")
               .eq("user_id", profile.id)
               .eq("class_id", dueClass.id)
               .eq("class_date", todayDate)
@@ -358,6 +491,22 @@ Deno.serve(async (req: Request) => {
             if (record.status === "sent") {
               result.notificationsSkipped++;
               continue;
+            }
+
+            // Avoid repeatedly attempting delivery when user still has no subscriptions
+            if (
+              record.status === "failed" &&
+              record.error === "No active push subscriptions for user"
+            ) {
+              const { count: subCount, error: countErr } = await supabase
+                .from("push_subscriptions")
+                .select("id", { count: "exact", head: true })
+                .eq("user_id", profile.id);
+
+              if (!countErr && (subCount ?? 0) === 0) {
+                result.notificationsSkipped++;
+                continue;
+              }
             }
 
             // Check if existing pending claim is stale (crashed/hung invocation > 2 minutes)
@@ -444,6 +593,7 @@ Deno.serve(async (req: Request) => {
             title: "ClassMate — Upcoming Class",
             body: `${subject} starts in ${leadMinutes} minutes.${detailSuffix}`,
             url: "/",
+            tag: `classmate-${dueClass.id}-${todayDate}-${leadMinutes}m`,
           };
 
           // f. Send to all subscribed devices for this student
@@ -467,10 +617,15 @@ Deno.serve(async (req: Request) => {
 
             if (pushResult.status === "sent") {
               sentToAnyDevice = true;
-              console.log(`[send-push-notification] Sent to user ${profile.id.slice(0,8)}... class=${dueClass.id}`);
+              console.log(
+                `[send-push-notification] Sent to user ${profile.id.slice(0, 8)}... class=${dueClass.id} origin=${getSafeEndpointOrigin(sub.endpoint)}`
+              );
             } else if (pushResult.status === "expired") {
               // Remove expired subscription
-              console.log(`[send-push-notification] Removing expired subscription ${sub.id}`);
+              console.log(
+                `[send-push-notification] Removing expired subscription ${sub.id} origin=${getSafeEndpointOrigin(sub.endpoint)}`
+              );
+              sendErrors.push("Push subscription expired or not found (HTTP 410/404) — removed stale subscription");
               const { error: deleteError } = await supabase
                 .from("push_subscriptions")
                 .delete()

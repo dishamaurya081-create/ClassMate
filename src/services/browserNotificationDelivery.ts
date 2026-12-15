@@ -84,7 +84,7 @@ export class BrowserNotificationDeliveryHandler implements NotificationDeliveryH
       const n = new Notification(notification.title, {
         body: notification.body,
         tag: notification.id,
-        icon: '/favicon.ico',
+        icon: '/pwa-192x192.png',
       });
 
       n.onclick = () => {

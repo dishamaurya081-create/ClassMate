@@ -35,6 +35,7 @@ import {
 import { AuthCallbackScreen } from './components/AuthCallbackScreen';
 import { isAuthCallbackUrl } from './utils/authCallback';
 import { PlusIcon, ClockIcon, GraduationCapIcon, AlertTriangleIcon, CalendarDaysIcon } from './components/Icons';
+import { syncExistingPushSubscriptionToSupabase } from './services/pushSubscriptionService';
 import './services/browserNotificationDelivery';
 import './styles/index.css';
 
@@ -105,6 +106,10 @@ const AppContent: React.FC = () => {
         setSettings(cloudSettings);
       }
       setSyncedUserId(currentUserId);
+      // Restore/sync existing browser push subscription to the authenticated user (non-blocking)
+      syncExistingPushSubscriptionToSupabase(currentUserId).catch((err) => {
+        console.warn('Push subscription sync error:', err);
+      });
     }).catch(() => {
       if (isMounted) {
         setSyncedUserId(currentUserId);
@@ -534,6 +539,7 @@ const AppContent: React.FC = () => {
             pwaPlatform={pwa.platform}
             pwaOnInstall={handlePWAInstallFromSettings}
             pwaOnOpenGuide={pwa.openInstallGuide}
+            isAdmin={isAdmin}
           />
         )}
 
