@@ -187,8 +187,9 @@ Deno.serve(async (req: Request) => {
         return jsonResponse({
           traceId,
           sent: 0,
-          total: 0,
           expired: 0,
+          failed: 0,
+          total: 0,
           errors: ["No active push subscriptions found for your account. Enable push notifications on this device first."],
           deviceResults: [],
         });
@@ -196,6 +197,7 @@ Deno.serve(async (req: Request) => {
 
       let sent = 0;
       let expired = 0;
+      let failed = 0;
       const errors: string[] = [];
       const deviceResults: Array<{
         endpointHash: string;
@@ -227,6 +229,7 @@ Deno.serve(async (req: Request) => {
         const origin = getSafeEndpointOrigin(sub.endpoint);
 
         if (!sub.subscription_json?.endpoint || !sub.subscription_json?.keys) {
+          failed++;
           const msg = `Invalid subscription JSON (hash=${endpointHash})`;
           errors.push(msg);
           deviceResults.push({ endpointHash, origin, status: "error", retained: true, message: msg });
@@ -255,6 +258,7 @@ Deno.serve(async (req: Request) => {
           errors.push(msg);
           deviceResults.push({ endpointHash, origin, status: "expired", retained: false, message: msg });
         } else {
+          failed++;
           const msg = `Error (hash=${endpointHash}, origin=${origin}): ${pushResult.message}`;
           console.error(`[send-push-notification] [${traceId}] Test push device ${msg} retained=true`);
           errors.push(msg);
@@ -262,7 +266,7 @@ Deno.serve(async (req: Request) => {
         }
       }
 
-      return jsonResponse({ traceId, sent, total: subs.length, expired, errors, deviceResults });
+      return jsonResponse({ traceId, sent, expired, failed, total: subs.length, errors, deviceResults });
     }
 
     // ── CORRECTION 2: Scheduler authentication ──────────────────────────────

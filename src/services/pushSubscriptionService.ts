@@ -363,7 +363,7 @@ export async function savePushSubscriptionToSupabase(
   }
 
   try {
-    const { error } = await supabase
+    const { data, error } = await supabase
       .from('push_subscriptions')
       .upsert(
         {
@@ -373,14 +373,23 @@ export async function savePushSubscriptionToSupabase(
           updated_at: new Date().toISOString(),
         },
         { onConflict: 'user_id,endpoint' }
-      );
+      )
+      .select('id, user_id, endpoint, updated_at')
+      .maybeSingle();
 
     if (error) {
       console.warn('ClassMate: savePushSubscription error:', error.message);
       return { success: false, message: `Could not save subscription: ${error.message}` };
     }
 
-    return { success: true, message: 'Push subscription saved to Supabase.' };
+    if (!data || data.endpoint !== subscription.endpoint || data.user_id !== userId) {
+      return {
+        success: false,
+        message: 'Subscription upsert did not return a verified database row (check session or RLS).',
+      };
+    }
+
+    return { success: true, message: 'Push subscription saved and verified in Supabase.' };
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : 'Unknown error';
     return { success: false, message: `Supabase error: ${msg}` };
@@ -761,16 +770,24 @@ export async function sendTestPushNotification(): Promise<{
     }
 
     const sent = Number(data?.sent ?? 0);
-    const total = Number(data?.total ?? sent);
+    const expiredCount = Number(data?.expired ?? 0);
+    const failedCount = Number(data?.failed ?? 0);
     const errors: string[] = Array.isArray(data?.errors) ? data.errors : [];
     const deviceResults: TestPushDeviceResult[] = Array.isArray(data?.deviceResults)
       ? data.deviceResults
       : [];
+    const total = Number(
+      data?.total ?? (deviceResults.length > 0 ? deviceResults.length : sent + expiredCount + failedCount)
+    );
 
     const thisDeviceResult = currentEndpointHash
       ? deviceResults.find((d) => d.endpointHash === currentEndpointHash)
       : undefined;
     const thisDeviceExpired = thisDeviceResult?.status === 'expired';
+    const thisDeviceNotTargeted =
+      Boolean(currentEndpointHash) && deviceResults.length > 0 && !thisDeviceResult;
+
+    const breakdown = `Accepted: ${sent}/${total}, Expired (410/404): ${expiredCount}, Failed: ${failedCount}`;
 
     if (thisDeviceExpired) {
       return {
@@ -779,27 +796,37 @@ export async function sendTestPushNotification(): Promise<{
         thisDeviceExpired: true,
         deviceResults,
         message:
-          `[${traceId}] This device's push subscription (hash ${currentEndpointHash}) was rejected by the push service (HTTP 410/404) and removed. ` +
-          `${sent > 0 ? `(${sent} other device(s) succeeded.) ` : ''}` +
-          `Tap "Re-subscribe This Device" to generate a fresh push token.`,
+          `[${traceId}] ${breakdown}. This device (${currentEndpointHash}) returned HTTP 410/404 and was removed. ` +
+          `Tap "Re-subscribe This Device" to create a fresh push subscription.`,
       };
     }
 
-    if (sent > 0 && errors.length === 0) {
-      return {
-        success: true,
-        traceId,
-        deviceResults,
-        message: `[${traceId}] Push service accepted test notification for ${sent} of ${total} device(s).`,
-      };
-    }
-
-    if (sent > 0 && errors.length > 0) {
+    if (thisDeviceNotTargeted) {
       return {
         success: false,
         traceId,
         deviceResults,
-        message: `[${traceId}] Partial delivery: sent to ${sent} of ${total} device(s). Failed: ${errors.join('; ')}`,
+        message:
+          `[${traceId}] ${breakdown}. This device (${currentEndpointHash}) was NOT in Supabase and was NOT targeted. ` +
+          `Tap "Sync This Device" or "Re-subscribe This Device" first.`,
+      };
+    }
+
+    if (sent > 0 && errors.length === 0 && expiredCount === 0 && failedCount === 0) {
+      return {
+        success: true,
+        traceId,
+        deviceResults,
+        message: `[${traceId}] ${breakdown}. Push service accepted test notification for all registered devices.`,
+      };
+    }
+
+    if (sent > 0) {
+      return {
+        success: false,
+        traceId,
+        deviceResults,
+        message: `[${traceId}] ${breakdown}. Details: ${errors.join('; ')}`,
       };
     }
 
@@ -807,7 +834,7 @@ export async function sendTestPushNotification(): Promise<{
       success: false,
       traceId,
       deviceResults,
-      message: `[${traceId}] ${errors.join('; ') || data?.message || 'No active push subscriptions found for your account.'}`,
+      message: `[${traceId}] ${breakdown}. ${errors.join('; ') || data?.message || 'No active push subscriptions found.'}`,
     };
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : 'Unknown error';

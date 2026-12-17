@@ -23,6 +23,7 @@ import {
   getPushNotificationDiagnostics,
   sendTestPushNotification,
   type PushNotificationDiagnostics,
+  type TestPushDeviceResult,
 } from '../services/pushSubscriptionService';
 import type { PushSubscriptionStatus } from '../types/webPush';
 import { useAuth } from '../context/useAuth';
@@ -131,6 +132,7 @@ export const Settings: React.FC<SettingsProps> = ({
     message: string;
     traceId?: string;
     thisDeviceExpired?: boolean;
+    deviceResults?: TestPushDeviceResult[];
   } | null>(null);
   const [swTraceStatus, setSwTraceStatus] = useState<{
     traceId: string | null;
@@ -302,6 +304,7 @@ export const Settings: React.FC<SettingsProps> = ({
         message: res.message,
         traceId: res.traceId,
         thisDeviceExpired: res.thisDeviceExpired,
+        deviceResults: res.deviceResults,
       });
       await loadDiagnostics();
     } finally {
@@ -1076,22 +1079,37 @@ export const Settings: React.FC<SettingsProps> = ({
               (diagnostics?.cloudSyncStatus === 'not_synced' ||
                 diagnostics?.subscriptionState === 'invalid' ||
                 diagnostics?.subscriptionState === 'missing') && (
-              <button
-                id="btn-repair-device-push"
-                type="button"
-                className="btn btn-primary btn-sm"
-                onClick={() => handleRepairDevice(Boolean(testPushResult?.thisDeviceExpired))}
-                disabled={isLoadingDiagnostics}
-              >
-                <RotateCcwIcon size={14} />
-                <span>
-                  {testPushResult?.thisDeviceExpired
-                    ? 'Re-subscribe This Device'
-                    : diagnostics?.cloudSyncStatus === 'not_synced'
-                    ? 'Sync This Device'
-                    : 'Repair This Device'}
-                </span>
-              </button>
+              <>
+                <button
+                  id="btn-repair-device-push"
+                  type="button"
+                  className="btn btn-primary btn-sm"
+                  onClick={() => handleRepairDevice(Boolean(testPushResult?.thisDeviceExpired))}
+                  disabled={isLoadingDiagnostics}
+                >
+                  <RotateCcwIcon size={14} />
+                  <span>
+                    {testPushResult?.thisDeviceExpired
+                      ? 'Re-subscribe This Device'
+                      : diagnostics?.cloudSyncStatus === 'not_synced'
+                      ? 'Sync This Device'
+                      : 'Repair This Device'}
+                  </span>
+                </button>
+
+                {diagnostics?.cloudSyncStatus === 'not_synced' && !testPushResult?.thisDeviceExpired && (
+                  <button
+                    id="btn-resubscribe-fresh-push"
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    onClick={() => handleRepairDevice(true)}
+                    disabled={isLoadingDiagnostics}
+                  >
+                    <RotateCcwIcon size={14} />
+                    <span>Re-subscribe (Fresh Token)</span>
+                  </button>
+                )}
+              </>
             )}
 
             {permissionState === 'granted' &&
@@ -1129,6 +1147,21 @@ export const Settings: React.FC<SettingsProps> = ({
               style={{ marginTop: '0.75rem' }}
             >
               <div>{testPushResult.message}</div>
+              {testPushResult.deviceResults && testPushResult.deviceResults.length > 0 && (
+                <ul style={{ margin: '0.4rem 0 0 1.1rem', padding: 0, fontSize: '0.78rem' }}>
+                  {testPushResult.deviceResults.map((d) => (
+                    <li key={d.endpointHash}>
+                      Device <code>{d.endpointHash}</code>
+                      {diagnostics?.currentEndpointHash === d.endpointHash ? ' (THIS DEVICE)' : ''}:{' '}
+                      {d.status === 'sent'
+                        ? 'accepted by push service'
+                        : d.status === 'expired'
+                        ? 'expired (410/404, removed)'
+                        : `failed (${d.message || 'error'})`}
+                    </li>
+                  ))}
+                </ul>
+              )}
               <div style={{ marginTop: '0.35rem', fontSize: '0.78rem', opacity: 0.9 }}>
                 <strong>This Device Service Worker:</strong>{' '}
                 {swTraceStatus && (!testPushResult.traceId || swTraceStatus.traceId === testPushResult.traceId)
