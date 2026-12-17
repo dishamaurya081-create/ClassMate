@@ -110,8 +110,11 @@ const AppContent: React.FC = () => {
         setSettings(cloudSettings);
       }
       setSyncedUserId(currentUserId);
-      // Restore/sync existing browser push subscription to the authenticated user (non-blocking)
-      syncExistingPushSubscriptionToSupabase(currentUserId).catch((err) => {
+      // Restore/create & verify browser push subscription for the authenticated user (non-blocking)
+      syncExistingPushSubscriptionToSupabase(
+        currentUserId,
+        cloudSettings?.remindersEnabled ?? true
+      ).catch((err) => {
         console.warn('Push subscription sync error:', err);
       });
     }).catch(() => {
@@ -124,6 +127,42 @@ const AppContent: React.FC = () => {
       isMounted = false;
     };
   }, [user]);
+
+  // Auto-sync push subscription if user grants notification permission later (e.g. via browser settings)
+  useEffect(() => {
+    if (!user?.id || !settings.remindersEnabled) return;
+    const currentUserId = user.id;
+
+    const handleVisibilityOrPermission = () => {
+      if (document.visibilityState === 'visible' && typeof Notification !== 'undefined' && Notification.permission === 'granted') {
+        syncExistingPushSubscriptionToSupabase(currentUserId, true).catch(() => {/* silent */});
+      }
+    };
+
+    document.addEventListener('visibilitychange', handleVisibilityOrPermission);
+
+    let permStatus: PermissionStatus | null = null;
+    if (typeof navigator !== 'undefined' && navigator.permissions?.query) {
+      navigator.permissions
+        .query({ name: 'notifications' as PermissionName })
+        .then((status) => {
+          permStatus = status;
+          status.onchange = () => {
+            if (status.state === 'granted') {
+              syncExistingPushSubscriptionToSupabase(currentUserId, true).catch(() => {/* silent */});
+            }
+          };
+        })
+        .catch(() => {/* Permissions API unsupported */});
+    }
+
+    return () => {
+      document.removeEventListener('visibilitychange', handleVisibilityOrPermission);
+      if (permStatus) {
+        permStatus.onchange = null;
+      }
+    };
+  }, [user?.id, settings.remindersEnabled]);
 
   // Update clock every second
   useEffect(() => {

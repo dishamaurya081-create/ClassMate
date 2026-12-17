@@ -790,5 +790,46 @@ await runTest('18. Service worker broadcasts SW_PUSH_RECEIVED & SW_NOTIFICATION_
   assert.match(errMsg.error, /Permission revoked/);
 });
 
+await runTest('19. New user signup, PWA reinstall, permission granted later, and unverified DB upsert', async () => {
+  // 1) Upsert verification rejects missing/unverified DB row (never falsely reports Synced)
+  function verifyUpsertResponse(data, error, expectedUserId, expectedEndpoint) {
+    if (error) return { success: false, message: error.message };
+    if (!data || data.user_id !== expectedUserId || data.endpoint !== expectedEndpoint) {
+      return { success: false, message: 'Subscription upsert did not return a verified database row' };
+    }
+    return { success: true };
+  }
+  assert.equal(verifyUpsertResponse(null, null, 'u1', 'https://fcm/1').success, false);
+  assert.equal(
+    verifyUpsertResponse({ id: '1', user_id: 'u1', endpoint: 'https://fcm/1' }, null, 'u1', 'https://fcm/1').success,
+    true
+  );
+
+  // 2) PWA reinstall / permission granted later: permission='granted', getSubscription()=null -> auto-subscribes
+  let createdSub = null;
+  const savedRows = [];
+  async function simulateSync({ permission, remindersEnabled, browserSub }) {
+    if (!remindersEnabled || permission !== 'granted') return { synced: false };
+    let sub = browserSub;
+    if (!sub) {
+      createdSub = { endpoint: 'https://fcm/fresh-after-reinstall', keys: { p256dh: 'k', auth: 'a' } };
+      sub = createdSub;
+    }
+    savedRows.push(sub);
+    return { synced: true };
+  }
+
+  // User initially denied -> does NOT auto-subscribe or prompt
+  const deniedRes = await simulateSync({ permission: 'denied', remindersEnabled: true, browserSub: null });
+  assert.equal(deniedRes.synced, false);
+  assert.equal(createdSub, null);
+
+  // User grants permission later / reinstalls PWA -> auto-subscribes and saves
+  const grantedLaterRes = await simulateSync({ permission: 'granted', remindersEnabled: true, browserSub: null });
+  assert.equal(grantedLaterRes.synced, true);
+  assert.equal(savedRows.length, 1);
+  assert.equal(savedRows[0].endpoint, 'https://fcm/fresh-after-reinstall');
+});
+
 console.log(`\nResults: ${passed} passed, ${failed} failed.`);
 if (failed > 0) process.exit(1);

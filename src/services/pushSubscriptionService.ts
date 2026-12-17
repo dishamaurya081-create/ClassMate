@@ -464,14 +464,20 @@ export async function deletePushSubscriptionFromSupabase(
 }
 
 /**
- * Restores/syncs the browser's active PushSubscription to Supabase for the currently
- * authenticated user. Does NOT prompt for permission or overwrite valid subscriptions.
+ * Restores/syncs the browser's PushSubscription to Supabase for the currently
+ * authenticated user. When Notification.permission is already 'granted' and
+ * reminders are enabled, automatically creates or repairs a missing/mismatched
+ * PushSubscription (never prompts for permission).
  */
 export async function syncExistingPushSubscriptionToSupabase(
-  userId: string
+  userId: string,
+  remindersEnabled = true
 ): Promise<{ synced: boolean; reason: string }> {
   if (!isSupabaseConfigured || !userId || !isValidUuid(userId)) {
     return { synced: false, reason: 'not_configured_or_invalid_user' };
+  }
+  if (!remindersEnabled) {
+    return { synced: false, reason: 'reminders_disabled' };
   }
   if (!isWebPushSupported() || Notification.permission !== 'granted' || !isVapidConfigured()) {
     return { synced: false, reason: 'push_not_ready' };
@@ -483,27 +489,39 @@ export async function syncExistingPushSubscriptionToSupabase(
   }
 
   try {
+    let serialized: SerializedPushSubscription | null = null;
     const browserSub = await registration.pushManager.getSubscription();
-    if (!browserSub) {
-      return { synced: false, reason: 'no_browser_subscription' };
+
+    if (browserSub) {
+      const expectedKey = urlBase64ToUint8Array(VAPID_PUBLIC_KEY);
+      const existingKeyBuf = browserSub.options?.applicationServerKey;
+      const keyMatches = existingKeyBuf
+        ? uint8ArraysEqual(new Uint8Array(existingKeyBuf), expectedKey)
+        : true;
+
+      if (keyMatches) {
+        serialized = serializePushSubscription(browserSub);
+      } else {
+        console.warn('ClassMate: Browser push subscription VAPID key mismatch detected; renewing.');
+        await deletePushSubscriptionFromSupabase(userId, browserSub.endpoint);
+        await browserSub.unsubscribe();
+      }
     }
 
-    const expectedKey = urlBase64ToUint8Array(VAPID_PUBLIC_KEY);
-    const existingKeyBuf = browserSub.options?.applicationServerKey;
-    if (existingKeyBuf && !uint8ArraysEqual(new Uint8Array(existingKeyBuf), expectedKey)) {
-      console.warn('ClassMate: Browser push subscription VAPID key mismatch detected during sync.');
-      return { synced: false, reason: 'vapid_key_mismatch' };
-    }
-
-    const serialized = serializePushSubscription(browserSub);
+    // If no valid browser subscription exists yet (e.g. PWA reinstalled or permission granted later),
+    // create one now since Notification.permission is already 'granted'.
     if (!serialized) {
-      return { synced: false, reason: 'invalid_browser_subscription' };
+      const subRes = await subscribeToWebPush();
+      if (!subRes.success || !subRes.subscription) {
+        return { synced: false, reason: subRes.message };
+      }
+      serialized = subRes.subscription;
     }
 
     const saveResult = await savePushSubscriptionToSupabase(userId, serialized);
     if (saveResult.success) {
       console.info(
-        'ClassMate: Synced existing push subscription for user',
+        'ClassMate: Verified & synced push subscription for user',
         userId.slice(0, 8),
         'origin:',
         formatSafeEndpointHost(serialized.endpoint)
@@ -514,7 +532,7 @@ export async function syncExistingPushSubscriptionToSupabase(
     return { synced: false, reason: saveResult.message };
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : 'Unknown error';
-    console.warn('ClassMate: Failed to sync existing push subscription:', msg);
+    console.warn('ClassMate: Failed to sync push subscription:', msg);
     return { synced: false, reason: msg };
   }
 }

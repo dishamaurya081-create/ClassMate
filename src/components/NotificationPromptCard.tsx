@@ -1,4 +1,4 @@
-﻿import React, { useState } from "react";
+import React, { useState } from "react";
 import {
   isNotificationSupported,
   requestNotificationPermission,
@@ -52,19 +52,25 @@ export const NotificationPromptCard: React.FC<NotificationPromptCardProps> = ({
           const result = await subscribeToWebPush();
 
           if (result.success && result.subscription) {
-            // Save subscription to Supabase push_subscriptions table
+            // Save subscription to Supabase push_subscriptions table and verify row
             const saveResult = await savePushSubscriptionToSupabase(userId, result.subscription);
             if (!saveResult.success) {
-              // CASE 5: Save failed -- non-blocking, continue to dashboard
-              console.warn("ClassMate: Push subscription save failed (non-blocking):", saveResult.message);
+              setFeedback(
+                `Notifications allowed, but cloud sync failed: ${saveResult.message}. Tap "Allow Notifications" to retry or continue to Dashboard.`
+              );
+              setIsWorking(false);
+              return;
             }
           } else {
-            // CASE 5: Push subscribe failed -- non-blocking
-            console.warn("ClassMate: Push subscription creation failed (non-blocking):", result.message);
+            setFeedback(
+              `Notifications allowed, but push setup failed: ${result.message}. Tap "Allow Notifications" to retry.`
+            );
+            setIsWorking(false);
+            return;
           }
         }
 
-        // Continue to dashboard regardless of push subscription outcome
+        // Continue to dashboard after verified push subscription
         onDismiss();
       } else if (permission === "denied") {
         // CASE 2: Denied -- do not repeat, proceed to dashboard
@@ -136,7 +142,7 @@ export const NotificationPromptCard: React.FC<NotificationPromptCardProps> = ({
             onClick={handleMaybeLater}
             disabled={isWorking}
           >
-            Maybe later
+            {feedback ? "Continue to Dashboard" : "Maybe later"}
           </button>
         </div>
 
