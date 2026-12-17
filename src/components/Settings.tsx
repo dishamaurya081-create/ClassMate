@@ -121,7 +121,7 @@ export const Settings: React.FC<SettingsProps> = ({
     message: string;
   } | null>(null);
 
-  // Admin-only notification diagnostics state
+  // Diagnostics state (user-scoped via RLS)
   const [diagnostics, setDiagnostics] = useState<PushNotificationDiagnostics | null>(null);
   const [isLoadingDiagnostics, setIsLoadingDiagnostics] = useState(false);
   const [isSendingTestPush, setIsSendingTestPush] = useState(false);
@@ -131,7 +131,7 @@ export const Settings: React.FC<SettingsProps> = ({
   } | null>(null);
 
   const loadDiagnostics = React.useCallback(async () => {
-    if (!isAdmin || !user?.id) return;
+    if (!user?.id) return;
     setIsLoadingDiagnostics(true);
     try {
       const diag = await getPushNotificationDiagnostics(user.id);
@@ -139,18 +139,31 @@ export const Settings: React.FC<SettingsProps> = ({
     } finally {
       setIsLoadingDiagnostics(false);
     }
-  }, [isAdmin, user?.id]);
+  }, [user?.id]);
 
-  // On mount: eagerly register SW and asynchronously read current push subscription status
+  // On mount or user change: register SW, wait for readiness, then read push subscription status
   React.useEffect(() => {
     if (!isWebPushSupported()) return;
-    // Register SW eagerly so it is ready when the user subscribes
-    registerServiceWorker().catch(() => {/* silent */});
-    getPushSubscriptionStatus().then(setPushStatus).catch(() => setPushStatus('error'));
-  }, []);
+    let active = true;
+    (async () => {
+      try {
+        await registerServiceWorker();
+        const ps = await getPushSubscriptionStatus();
+        if (active) {
+          setPushStatus(ps);
+          setPermissionState(getNotificationPermission());
+        }
+      } catch {
+        if (active) setPushStatus('error');
+      }
+    })();
+    return () => {
+      active = false;
+    };
+  }, [user?.id]);
 
   React.useEffect(() => {
-    if (!isAdmin || !user?.id) return;
+    if (!user?.id) return;
     let active = true;
     getPushNotificationDiagnostics(user.id)
       .then((diag) => {
@@ -160,7 +173,7 @@ export const Settings: React.FC<SettingsProps> = ({
     return () => {
       active = false;
     };
-  }, [isAdmin, user?.id]);
+  }, [user?.id]);
 
   const notifEvaluation = useMemo(() => {
     if (!classes || classes.length === 0) return null;
@@ -193,12 +206,16 @@ export const Settings: React.FC<SettingsProps> = ({
         if (saveResult.success) {
           setPushStatus('subscribed');
           setPushFeedback({ type: 'success', message: 'Push notifications enabled on this device.' });
-          if (isAdmin) {
-            loadDiagnostics().catch(() => {/* silent */});
+          if (!settings.remindersEnabled) {
+            await onUpdateSettings({ ...settings, remindersEnabled: true });
           }
+          loadDiagnostics().catch(() => {/* silent */});
         } else {
-          setPushStatus('not_subscribed');
-          setPushFeedback({ type: 'warning', message: saveResult.message });
+          setPushStatus('subscribed');
+          setPushFeedback({
+            type: 'warning',
+            message: `Browser subscribed, but cloud sync failed (${saveResult.message}). Will retry when online.`,
+          });
         }
       } else {
         setPushFeedback({ type: 'warning', message: result.message });
@@ -223,9 +240,7 @@ export const Settings: React.FC<SettingsProps> = ({
       await deletePushSubscriptionFromSupabase(user.id, currentSub?.endpoint);
       setPushStatus('not_subscribed');
       setPushFeedback({ type: 'success', message: 'Push notifications disabled on this device.' });
-      if (isAdmin) {
-        loadDiagnostics().catch(() => {/* silent */});
-      }
+      loadDiagnostics().catch(() => {/* silent */});
     } catch {
       setPushFeedback({ type: 'error', message: 'Could not fully disable push notifications.' });
     } finally {
@@ -234,7 +249,7 @@ export const Settings: React.FC<SettingsProps> = ({
   };
 
   const handleSendTestPush = async () => {
-    if (!isAdmin || !user) return;
+    if (!user) return;
     setIsSendingTestPush(true);
     setTestPushResult(null);
     try {
@@ -689,6 +704,10 @@ export const Settings: React.FC<SettingsProps> = ({
             <div className="notif-permission-notice notif-notice-success">
               ✅ This device is subscribed to background push. Class reminders will be delivered
               even when ClassMate is closed.
+              <div style={{ marginTop: '0.4rem', fontSize: '0.8rem', opacity: 0.9 }}>
+                Push notifications are enabled in ClassMate. Your phone&apos;s Do Not Disturb,
+                Silent Mode, or notification settings may temporarily silence or hide alerts.
+              </div>
             </div>
           )}
 
@@ -855,21 +874,53 @@ export const Settings: React.FC<SettingsProps> = ({
         )}
       </div>
 
-      {/* Admin-Only Notification Diagnostics Card */}
-      {isAdmin && (
+      {/* Notification Status & Diagnostics Card */}
+      {user && (
         <div className="settings-card">
           <h3 className="settings-card-title">
             <BellIcon size={18} />
-            <span>Admin Notification Diagnostics</span>
+            <span>Notification Status &amp; Diagnostics</span>
           </h3>
           <p style={{ fontSize: '0.85rem', color: 'var(--text-secondary)', marginBottom: '1rem' }}>
-            Diagnostic status for your current browser and authenticated admin account.
+            Diagnostic status for your current browser and authenticated account
+            {isAdmin ? ' (Admin)' : ''}.
           </p>
 
           <div style={{ display: 'grid', gap: '0.5rem', fontSize: '0.85rem', marginBottom: '1rem' }}>
-            <div><strong>Browser Permission:</strong> {permissionState}</div>
-            <div><strong>Service Worker:</strong> {diagnostics?.serviceWorkerStatus ?? 'checking...'}</div>
-            <div><strong>Push Subscription:</strong> {pushStatus}</div>
+            <div>
+              <strong>ClassMate Reminder Preference:</strong>{' '}
+              {settings.remindersEnabled ? `ON (${settings.remindMinutesBefore}m before)` : 'OFF'}
+            </div>
+            <div>
+              <strong>Browser Notification Permission:</strong>{' '}
+              {permissionState === 'granted'
+                ? 'Granted'
+                : permissionState === 'denied'
+                ? 'Denied (blocked in browser settings)'
+                : permissionState === 'default'
+                ? 'Default (not requested yet)'
+                : 'Unsupported'}
+            </div>
+            <div>
+              <strong>Push Subscription:</strong>{' '}
+              {diagnostics?.subscriptionState === 'active'
+                ? 'Active'
+                : diagnostics?.subscriptionState === 'invalid'
+                ? 'Invalid (needs repair)'
+                : pushStatus === 'subscribed'
+                ? 'Active'
+                : 'Missing'}
+            </div>
+            <div>
+              <strong>Service Worker:</strong>{' '}
+              {diagnostics?.serviceWorkerStatus === 'active' ||
+              diagnostics?.serviceWorkerStatus === 'waiting' ||
+              diagnostics?.serviceWorkerStatus === 'installing'
+                ? `Registered (${diagnostics.serviceWorkerStatus})`
+                : diagnostics?.serviceWorkerStatus === 'unsupported'
+                ? 'Unsupported'
+                : 'Not registered'}
+            </div>
             <div>
               <strong>Last Subscription Update:</strong>{' '}
               {diagnostics?.lastSubscriptionUpdatedAt
@@ -877,18 +928,13 @@ export const Settings: React.FC<SettingsProps> = ({
                 : 'None recorded'}
             </div>
             <div>
-              <strong>Configuration:</strong>{' '}
-              VAPID {isVapidConfigured() ? 'configured' : 'missing'} · Reminders{' '}
-              {settings.remindersEnabled ? `enabled (${settings.remindMinutesBefore}m before)` : 'disabled'}
+              <strong>Last Successful Push Attempt:</strong>{' '}
+              {diagnostics?.lastSuccessfulPushAt
+                ? new Date(diagnostics.lastSuccessfulPushAt).toLocaleString()
+                : 'None recorded'}
             </div>
             <div>
-              <strong>Last Delivery Status:</strong>{' '}
-              {diagnostics?.lastDeliveryStatus
-                ? `${diagnostics.lastDeliveryStatus}${diagnostics.lastDeliveryAt ? ` (${new Date(diagnostics.lastDeliveryAt).toLocaleString()})` : ''}`
-                : 'No deliveries recorded'}
-            </div>
-            <div>
-              <strong>Latest Delivery Error:</strong>{' '}
+              <strong>Latest Error:</strong>{' '}
               {diagnostics?.latestDeliveryError
                 ? `${diagnostics.latestDeliveryError}${diagnostics.latestDeliveryErrorAt ? ` (${new Date(diagnostics.latestDeliveryErrorAt).toLocaleString()})` : ''}`
                 : 'None'}
@@ -897,25 +943,25 @@ export const Settings: React.FC<SettingsProps> = ({
 
           <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
             <button
-              id="btn-admin-test-push"
+              id="btn-test-push"
               type="button"
               className="btn btn-primary btn-sm"
               onClick={handleSendTestPush}
               disabled={isSendingTestPush || pushStatus !== 'subscribed'}
             >
               <BellIcon size={14} />
-              <span>{isSendingTestPush ? 'Sending Test Push…' : 'Send Test Push'}</span>
+              <span>{isSendingTestPush ? 'Sending Test Push…' : 'Send Test Push Notification'}</span>
             </button>
 
             <button
-              id="btn-admin-refresh-diagnostics"
+              id="btn-refresh-diagnostics"
               type="button"
               className="btn btn-secondary btn-sm"
               onClick={() => loadDiagnostics()}
               disabled={isLoadingDiagnostics}
             >
               <RotateCcwIcon size={14} />
-              <span>{isLoadingDiagnostics ? 'Refreshing…' : 'Refresh Diagnostics'}</span>
+              <span>{isLoadingDiagnostics ? 'Refreshing…' : 'Refresh Status'}</span>
             </button>
           </div>
 

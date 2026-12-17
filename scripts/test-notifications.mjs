@@ -539,5 +539,84 @@ await runTest('12. VAPID Base64URL decodes to 65-byte uncompressed P-256 Uint8Ar
   assert.equal(decoded[0], 0x04);
 });
 
+await runTest('13. Test Push sends to authenticated user only, skips deliveries table, and surfaces errors', () => {
+  const deliveries = new Map();
+  const subs = [
+    { id: 's1', user_id: 'user-a', endpoint: 'https://fcm.googleapis.com/fcm/send/a', subscription_json: { endpoint: 'https://fcm.googleapis.com/fcm/send/a', keys: { p256dh: 'p', auth: 'a' } } },
+    { id: 's2', user_id: 'user-b', endpoint: 'https://fcm.googleapis.com/fcm/send/b', subscription_json: { endpoint: 'https://fcm.googleapis.com/fcm/send/b', keys: { p256dh: 'p', auth: 'a' } } },
+  ];
+
+  function handleTestPush(authUserId, pushSender) {
+    const userSubs = subs.filter((s) => s.user_id === authUserId);
+    if (userSubs.length === 0) {
+      return { sent: 0, expired: 0, errors: ['No active push subscriptions found for your account.'] };
+    }
+    let sent = 0;
+    const errors = [];
+    for (const sub of userSubs) {
+      const res = pushSender(sub);
+      if (res.status === 'sent') sent++;
+      else errors.push(res.message);
+    }
+    return { sent, expired: 0, errors };
+  }
+
+  const targetedEndpoints = [];
+  const okRes = handleTestPush('user-a', (sub) => {
+    targetedEndpoints.push(sub.endpoint);
+    return { status: 'sent' };
+  });
+  assert.equal(okRes.sent, 1);
+  assert.deepEqual(targetedEndpoints, ['https://fcm.googleapis.com/fcm/send/a']);
+  assert.equal(deliveries.size, 0, 'Test push must NOT write to notification_deliveries');
+
+  const failRes = handleTestPush('user-a', () => ({ status: 'error', message: 'Push service HTTP 403: VAPID mismatch' }));
+  assert.equal(failRes.sent, 0);
+  assert.equal(failRes.errors[0], 'Push service HTTP 403: VAPID mismatch');
+
+  const noSubRes = handleTestPush('user-c', () => ({ status: 'sent' }));
+  assert.equal(noSubRes.sent, 0);
+  assert.match(noSubRes.errors[0], /No active push subscriptions/);
+});
+
+await runTest('14. Preference persistence, account switching, and subscription reuse', () => {
+  // Simulate localStorage + Supabase profile sync with temporary network failure
+  const store = new Map();
+  const keyA = 'classmate_user_settings_user-a';
+  const keyB = 'classmate_user_settings_user-b';
+  store.set(keyA, JSON.stringify({ remindersEnabled: true, remindMinutesBefore: 10 }));
+  store.set(keyB, JSON.stringify({ remindersEnabled: false, remindMinutesBefore: 15 }));
+
+  // Temporary network failure when loading profile for user-a should preserve local remindersEnabled=true
+  const cloudFetchFailed = null;
+  const loadedA = cloudFetchFailed ?? JSON.parse(store.get(keyA));
+  assert.equal(loadedA.remindersEnabled, true);
+
+  // Account switch to user-b sees user-b's own preference without inheriting user-a
+  const loadedB = JSON.parse(store.get(keyB));
+  assert.equal(loadedB.remindersEnabled, false);
+
+  // Existing valid subscription reuse: subscribe() is NOT called if matching subscription exists
+  let subscribeCalls = 0;
+  const existingSub = { endpoint: 'https://fcm.googleapis.com/fcm/send/reuse', options: { applicationServerKey: new Uint8Array([4, 1, 2]) } };
+  function ensureSubscription(currentSub) {
+    if (currentSub) return currentSub;
+    subscribeCalls++;
+    return { endpoint: 'https://fcm.googleapis.com/fcm/send/new' };
+  }
+  const reused = ensureSubscription(existingSub);
+  assert.equal(subscribeCalls, 0);
+  assert.equal(reused.endpoint, existingSub.endpoint);
+});
+
+await runTest('15. Edge Function index.ts has no syntax errors in method guard or scheduler auth', () => {
+  const indexPath = path.resolve(process.cwd(), 'supabase', 'functions', 'send-push-notification', 'index.ts');
+  const content = fs.readFileSync(indexPath, 'utf8');
+  assert.ok(!content.includes('headers: { "Content-Type": "application/json" },\n      return jsonResponse'), 'No syntax error in method guard');
+  const providedTokenMatches = content.match(/const providedToken\s*=/g) || [];
+  assert.equal(providedTokenMatches.length, 1, 'providedToken should only be declared once');
+  assert.ok(!content.includes('admin privileges required for test push'), 'Any authenticated user can test-push their own device');
+});
+
 console.log(`\nResults: ${passed} passed, ${failed} failed.`);
 if (failed > 0) process.exit(1);

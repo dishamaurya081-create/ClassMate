@@ -515,7 +515,9 @@ export async function getPushSubscriptionStatus(): Promise<PushSubscriptionStatu
 
 export interface PushNotificationDiagnostics {
   serviceWorkerStatus: 'unsupported' | 'not_registered' | 'installing' | 'waiting' | 'active';
+  subscriptionState: 'active' | 'missing' | 'invalid';
   lastSubscriptionUpdatedAt: string | null;
+  lastSuccessfulPushAt: string | null;
   lastDeliveryStatus: 'pending' | 'sent' | 'failed' | null;
   lastDeliveryAt: string | null;
   latestDeliveryError: string | null;
@@ -529,8 +531,10 @@ export async function getPushNotificationDiagnostics(
   userId: string
 ): Promise<PushNotificationDiagnostics> {
   let serviceWorkerStatus: PushNotificationDiagnostics['serviceWorkerStatus'] = 'unsupported';
+  let subscriptionState: PushNotificationDiagnostics['subscriptionState'] = 'missing';
+
   if (typeof window !== 'undefined' && 'serviceWorker' in navigator) {
-    const reg = await getServiceWorkerRegistration();
+    const reg = await getReadyServiceWorkerRegistration();
     if (!reg) {
       serviceWorkerStatus = 'not_registered';
     } else if (reg.active) {
@@ -542,9 +546,30 @@ export async function getPushNotificationDiagnostics(
     } else {
       serviceWorkerStatus = 'not_registered';
     }
+
+    if (reg && 'PushManager' in window) {
+      try {
+        const sub = await reg.pushManager.getSubscription();
+        if (sub) {
+          const serialized = serializePushSubscription(sub);
+          if (!serialized) {
+            subscriptionState = 'invalid';
+          } else if (isVapidConfigured() && sub.options?.applicationServerKey) {
+            const expected = urlBase64ToUint8Array(VAPID_PUBLIC_KEY);
+            const matches = uint8ArraysEqual(new Uint8Array(sub.options.applicationServerKey), expected);
+            subscriptionState = matches ? 'active' : 'invalid';
+          } else {
+            subscriptionState = 'active';
+          }
+        }
+      } catch {
+        subscriptionState = 'invalid';
+      }
+    }
   }
 
   let lastSubscriptionUpdatedAt: string | null = null;
+  let lastSuccessfulPushAt: string | null = null;
   let lastDeliveryStatus: PushNotificationDiagnostics['lastDeliveryStatus'] = null;
   let lastDeliveryAt: string | null = null;
   let latestDeliveryError: string | null = null;
@@ -552,7 +577,7 @@ export async function getPushNotificationDiagnostics(
 
   if (isSupabaseConfigured && userId && isValidUuid(userId)) {
     try {
-      const [subRes, latestDeliveryRes, latestErrorRes] = await Promise.all([
+      const [subRes, latestDeliveryRes, lastSentRes, latestErrorRes] = await Promise.all([
         supabase
           .from('push_subscriptions')
           .select('updated_at')
@@ -565,6 +590,15 @@ export async function getPushNotificationDiagnostics(
           .select('status, sent_at, claimed_at')
           .eq('user_id', userId)
           .order('claimed_at', { ascending: false })
+          .limit(1)
+          .maybeSingle(),
+        supabase
+          .from('notification_deliveries')
+          .select('sent_at')
+          .eq('user_id', userId)
+          .eq('status', 'sent')
+          .not('sent_at', 'is', null)
+          .order('sent_at', { ascending: false })
           .limit(1)
           .maybeSingle(),
         supabase
@@ -585,6 +619,9 @@ export async function getPushNotificationDiagnostics(
         lastDeliveryStatus = latestDeliveryRes.data.status;
         lastDeliveryAt = latestDeliveryRes.data.sent_at || latestDeliveryRes.data.claimed_at;
       }
+      if (!lastSentRes.error && lastSentRes.data) {
+        lastSuccessfulPushAt = lastSentRes.data.sent_at;
+      }
       if (!latestErrorRes.error && latestErrorRes.data) {
         latestDeliveryError = latestErrorRes.data.error;
         latestDeliveryErrorAt = latestErrorRes.data.claimed_at;
@@ -596,7 +633,9 @@ export async function getPushNotificationDiagnostics(
 
   return {
     serviceWorkerStatus,
+    subscriptionState,
     lastSubscriptionUpdatedAt,
+    lastSuccessfulPushAt,
     lastDeliveryStatus,
     lastDeliveryAt,
     latestDeliveryError,
@@ -618,12 +657,36 @@ export async function sendTestPushNotification(): Promise<{
   }
 
   try {
+    const { data: sessionData, error: sessionError } = await supabase.auth.getSession();
+    const accessToken = sessionData?.session?.access_token;
+    if (sessionError || !accessToken) {
+      return {
+        success: false,
+        message: 'You must be signed in with a valid session to send a test push notification.',
+      };
+    }
+
     const { data, error } = await supabase.functions.invoke('send-push-notification', {
       body: { mode: 'test_push' },
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+      },
     });
 
     if (error) {
-      return { success: false, message: error.message || 'Failed to invoke test push.' };
+      let detail = error.message || 'Failed to invoke test push.';
+      const ctx = (error as { context?: Response }).context;
+      if (ctx && typeof ctx.json === 'function') {
+        try {
+          const body = await ctx.json();
+          if (body?.error) {
+            detail = String(body.error);
+          }
+        } catch {
+          // Ignore non-JSON error body
+        }
+      }
+      return { success: false, message: detail };
     }
 
     const sent = Number(data?.sent ?? 0);
@@ -633,7 +696,7 @@ export async function sendTestPushNotification(): Promise<{
     if (sent > 0) {
       return {
         success: true,
-        message: `Test push accepted by push service for ${sent} device(s).${expired > 0 ? ` (${expired} expired subscription removed)` : ''}`,
+        message: `Test notification sent via push service to ${sent} device(s).${expired > 0 ? ` (${expired} expired subscription removed)` : ''}`,
       };
     }
 

@@ -82,7 +82,11 @@ const AppContent: React.FC = () => {
 
   // Cloud synchronization with Supabase when authenticated
   useEffect(() => {
-    if (!user) return;
+    if (!user) {
+      setSyncedUserId(null);
+      setSettings(settingsStorage.getSettings(null));
+      return;
+    }
 
     let isMounted = true;
     const currentUserId = user.id;
