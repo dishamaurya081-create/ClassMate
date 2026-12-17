@@ -539,17 +539,21 @@ await runTest('12. VAPID Base64URL decodes to 65-byte uncompressed P-256 Uint8Ar
   assert.equal(decoded[0], 0x04);
 });
 
-await runTest('13. Test Push sends to authenticated user only, skips deliveries table, and surfaces errors', () => {
+await runTest('13. Test Push is ADMIN-ONLY (403 for non-admin), targets only requesting admin, skips deliveries table', () => {
   const deliveries = new Map();
+  const adminUsers = new Set(['admin-1']);
   const subs = [
-    { id: 's1', user_id: 'user-a', endpoint: 'https://fcm.googleapis.com/fcm/send/a', subscription_json: { endpoint: 'https://fcm.googleapis.com/fcm/send/a', keys: { p256dh: 'p', auth: 'a' } } },
-    { id: 's2', user_id: 'user-b', endpoint: 'https://fcm.googleapis.com/fcm/send/b', subscription_json: { endpoint: 'https://fcm.googleapis.com/fcm/send/b', keys: { p256dh: 'p', auth: 'a' } } },
+    { id: 's1', user_id: 'admin-1', endpoint: 'https://fcm.googleapis.com/fcm/send/admin-laptop', subscription_json: { endpoint: 'https://fcm.googleapis.com/fcm/send/admin-laptop', keys: { p256dh: 'p', auth: 'a' } } },
+    { id: 's2', user_id: 'student-1', endpoint: 'https://fcm.googleapis.com/fcm/send/student-phone', subscription_json: { endpoint: 'https://fcm.googleapis.com/fcm/send/student-phone', keys: { p256dh: 'p', auth: 'a' } } },
   ];
 
   function handleTestPush(authUserId, pushSender) {
+    if (!adminUsers.has(authUserId)) {
+      return { status: 403, error: 'Forbidden: admin privileges required for test push' };
+    }
     const userSubs = subs.filter((s) => s.user_id === authUserId);
     if (userSubs.length === 0) {
-      return { sent: 0, expired: 0, errors: ['No active push subscriptions found for your account.'] };
+      return { status: 200, sent: 0, expired: 0, errors: ['No active push subscriptions found for your account.'] };
     }
     let sent = 0;
     const errors = [];
@@ -558,28 +562,62 @@ await runTest('13. Test Push sends to authenticated user only, skips deliveries 
       if (res.status === 'sent') sent++;
       else errors.push(res.message);
     }
-    return { sent, expired: 0, errors };
+    return { status: 200, sent, expired: 0, errors };
   }
 
+  // Non-admin student rejected with 403
+  const nonAdminRes = handleTestPush('student-1', () => ({ status: 'sent' }));
+  assert.equal(nonAdminRes.status, 403);
+  assert.match(nonAdminRes.error, /admin privileges required/);
+
+  // Admin test push targets ONLY admin's own device(s)
   const targetedEndpoints = [];
-  const okRes = handleTestPush('user-a', (sub) => {
+  const okRes = handleTestPush('admin-1', (sub) => {
     targetedEndpoints.push(sub.endpoint);
     return { status: 'sent' };
   });
+  assert.equal(okRes.status, 200);
   assert.equal(okRes.sent, 1);
-  assert.deepEqual(targetedEndpoints, ['https://fcm.googleapis.com/fcm/send/a']);
+  assert.deepEqual(targetedEndpoints, ['https://fcm.googleapis.com/fcm/send/admin-laptop']);
   assert.equal(deliveries.size, 0, 'Test push must NOT write to notification_deliveries');
 
-  const failRes = handleTestPush('user-a', () => ({ status: 'error', message: 'Push service HTTP 403: VAPID mismatch' }));
+  // Push service error surfaced
+  const failRes = handleTestPush('admin-1', () => ({ status: 'error', message: 'Push service HTTP 403: VAPID mismatch' }));
   assert.equal(failRes.sent, 0);
   assert.equal(failRes.errors[0], 'Push service HTTP 403: VAPID mismatch');
-
-  const noSubRes = handleTestPush('user-c', () => ({ status: 'sent' }));
-  assert.equal(noSubRes.sent, 0);
-  assert.match(noSubRes.errors[0], /No active push subscriptions/);
 });
 
-await runTest('14. Preference persistence, account switching, and subscription reuse', () => {
+await runTest('14. Separate laptop & phone subscriptions for same account; expired phone sub does not delete laptop sub', () => {
+  const deliveries = new Map();
+  const subs = [
+    { id: 'sub-laptop', user_id: 'user-1', endpoint: 'https://fcm.googleapis.com/fcm/send/laptop' },
+    { id: 'sub-phone', user_id: 'user-1', endpoint: 'https://fcm.googleapis.com/fcm/send/phone' },
+  ];
+
+  const res = runSchedulerCycle({
+    profiles: [baseProfile],
+    classes: [baseClass],
+    events: [],
+    suspensions: [],
+    subscriptions: subs,
+    deliveries,
+    todayDate: '2026-12-15',
+    currentMinutes: timeToMinutes('08:40'),
+    pushSender: (sub) => {
+      if (sub.id === 'sub-phone') return { status: 'expired' };
+      return { status: 'sent' };
+    },
+  });
+
+  // Delivery succeeded via laptop
+  assert.equal(res.sent, 1);
+  assert.equal(deliveries.get('user-1|mon-1|2026-12-15|10').status, 'sent');
+  // Expired phone subscription removed, valid laptop subscription preserved
+  assert.equal(subs.length, 1);
+  assert.equal(subs[0].id, 'sub-laptop');
+});
+
+await runTest('15. Preference persistence, account switching, and subscription reuse', () => {
   // Simulate localStorage + Supabase profile sync with temporary network failure
   const store = new Map();
   const keyA = 'classmate_user_settings_user-a';
@@ -609,13 +647,14 @@ await runTest('14. Preference persistence, account switching, and subscription r
   assert.equal(reused.endpoint, existingSub.endpoint);
 });
 
-await runTest('15. Edge Function index.ts has no syntax errors in method guard or scheduler auth', () => {
+await runTest('16. Edge Function index.ts enforces admin_users check for test_push and has valid syntax', () => {
   const indexPath = path.resolve(process.cwd(), 'supabase', 'functions', 'send-push-notification', 'index.ts');
   const content = fs.readFileSync(indexPath, 'utf8');
   assert.ok(!content.includes('headers: { "Content-Type": "application/json" },\n      return jsonResponse'), 'No syntax error in method guard');
   const providedTokenMatches = content.match(/const providedToken\s*=/g) || [];
   assert.equal(providedTokenMatches.length, 1, 'providedToken should only be declared once');
-  assert.ok(!content.includes('admin privileges required for test push'), 'Any authenticated user can test-push their own device');
+  assert.ok(content.includes('.from("admin_users")'), 'Edge Function must verify admin_users table');
+  assert.ok(content.includes('admin privileges required for test push'), 'Non-admin test_push must be rejected with 403');
 });
 
 console.log(`\nResults: ${passed} passed, ${failed} failed.`);

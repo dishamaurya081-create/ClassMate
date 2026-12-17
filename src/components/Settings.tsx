@@ -19,6 +19,7 @@ import {
   unsubscribeFromWebPush,
   savePushSubscriptionToSupabase,
   deletePushSubscriptionFromSupabase,
+  syncExistingPushSubscriptionToSupabase,
   getPushNotificationDiagnostics,
   sendTestPushNotification,
   type PushNotificationDiagnostics,
@@ -249,7 +250,7 @@ export const Settings: React.FC<SettingsProps> = ({
   };
 
   const handleSendTestPush = async () => {
-    if (!user) return;
+    if (!isAdmin || !user) return;
     setIsSendingTestPush(true);
     setTestPushResult(null);
     try {
@@ -261,6 +262,22 @@ export const Settings: React.FC<SettingsProps> = ({
       await loadDiagnostics();
     } finally {
       setIsSendingTestPush(false);
+    }
+  };
+
+  const handleSyncDevice = async () => {
+    if (!user) return;
+    setIsLoadingDiagnostics(true);
+    try {
+      const res = await syncExistingPushSubscriptionToSupabase(user.id);
+      if (res.synced) {
+        setPushFeedback({ type: 'success', message: 'This device subscription is now synced to your account.' });
+      } else {
+        setPushFeedback({ type: 'warning', message: `Could not sync device subscription (${res.reason}).` });
+      }
+      await loadDiagnostics();
+    } finally {
+      setIsLoadingDiagnostics(false);
     }
   };
 
@@ -922,6 +939,16 @@ export const Settings: React.FC<SettingsProps> = ({
                 : 'Not registered'}
             </div>
             <div>
+              <strong>Cloud Sync (This Device):</strong>{' '}
+              {diagnostics?.cloudSyncStatus === 'synced'
+                ? `Synced${diagnostics.deviceCountForUser != null ? ` (${diagnostics.deviceCountForUser} device(s) on account)` : ''}`
+                : diagnostics?.cloudSyncStatus === 'not_synced'
+                ? 'Not synced to this account (tap Sync This Device below)'
+                : diagnostics?.cloudSyncStatus === 'offline_or_error'
+                ? 'Offline or temporary sync error (browser subscription preserved)'
+                : 'No active browser subscription on this device'}
+            </div>
+            <div>
               <strong>Last Subscription Update:</strong>{' '}
               {diagnostics?.lastSubscriptionUpdatedAt
                 ? new Date(diagnostics.lastSubscriptionUpdatedAt).toLocaleString()
@@ -942,16 +969,31 @@ export const Settings: React.FC<SettingsProps> = ({
           </div>
 
           <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
-            <button
-              id="btn-test-push"
-              type="button"
-              className="btn btn-primary btn-sm"
-              onClick={handleSendTestPush}
-              disabled={isSendingTestPush || pushStatus !== 'subscribed'}
-            >
-              <BellIcon size={14} />
-              <span>{isSendingTestPush ? 'Sending Test Push…' : 'Send Test Push Notification'}</span>
-            </button>
+            {isAdmin && (
+              <button
+                id="btn-test-push"
+                type="button"
+                className="btn btn-primary btn-sm"
+                onClick={handleSendTestPush}
+                disabled={isSendingTestPush || pushStatus !== 'subscribed'}
+              >
+                <BellIcon size={14} />
+                <span>{isSendingTestPush ? 'Sending Test Push…' : 'Send Test Push Notification'}</span>
+              </button>
+            )}
+
+            {diagnostics?.cloudSyncStatus === 'not_synced' && pushStatus === 'subscribed' && (
+              <button
+                id="btn-sync-device-push"
+                type="button"
+                className="btn btn-primary btn-sm"
+                onClick={handleSyncDevice}
+                disabled={isLoadingDiagnostics}
+              >
+                <RotateCcwIcon size={14} />
+                <span>Sync This Device</span>
+              </button>
+            )}
 
             <button
               id="btn-refresh-diagnostics"
@@ -965,7 +1007,7 @@ export const Settings: React.FC<SettingsProps> = ({
             </button>
           </div>
 
-          {testPushResult && (
+          {isAdmin && testPushResult && (
             <div
               className={`notif-test-feedback ${
                 testPushResult.type === 'success' ? 'notif-notice-success' : 'notif-notice-error'

@@ -137,7 +137,25 @@ Deno.serve(async (req: Request) => {
       }
 
       const authUser = userData.user;
-      console.log(`[send-push-notification] Test push requested by user ${authUser.id.slice(0, 8)}...`);
+
+      // Enforce admin-only access via public.admin_users
+      const { data: adminRow, error: adminErr } = await supabaseAdmin
+        .from("admin_users")
+        .select("id, role")
+        .eq("user_id", authUser.id)
+        .maybeSingle();
+
+      if (adminErr) {
+        console.error("[send-push-notification] Admin check failed:", adminErr.message);
+        return jsonResponse({ error: "Failed to verify administrator privileges." }, 500);
+      }
+
+      if (!adminRow) {
+        console.warn(`[send-push-notification] Rejected test_push from non-admin user ${authUser.id.slice(0, 8)}...`);
+        return jsonResponse({ error: "Forbidden: admin privileges required for test push" }, 403);
+      }
+
+      console.log(`[send-push-notification] Test push requested by admin ${authUser.id.slice(0, 8)}...`);
 
       const { data: subs, error: subErr } = await supabaseAdmin
         .from("push_subscriptions")
@@ -604,17 +622,15 @@ Deno.serve(async (req: Request) => {
 
               if (pushResult.status === "sent") {
                 sentToAnyDevice = true;
-                console.log(`[send-push-notification] Sent to user ${profile.id.slice(0, 8)}... class=${dueClass.id}`);
                 console.log(
                   `[send-push-notification] Sent to user ${profile.id.slice(0, 8)}... class=${dueClass.id} origin=${getSafeEndpointOrigin(sub.endpoint)}`
                 );
               } else if (pushResult.status === "expired") {
                 // Remove expired subscription
-                console.log(`[send-push-notification] Removing expired subscription ${sub.id}`);
-                console.log(
+                console.warn(
                   `[send-push-notification] Removing expired subscription ${sub.id} origin=${getSafeEndpointOrigin(sub.endpoint)}`
                 );
-                sendErrors.push("Push subscription expired or not found (HTTP 410/404) — removed stale subscription");
+                sendErrors.push(`Expired (${getSafeEndpointOrigin(sub.endpoint)}): HTTP 410/404`);
                 const { error: deleteError } = await supabase
                   .from("push_subscriptions")
                   .delete()
@@ -623,8 +639,11 @@ Deno.serve(async (req: Request) => {
                   result.errors.push(`Failed to delete expired sub: ${deleteError.message}`);
                 }
               } else {
+                console.error(
+                  `[send-push-notification] Device push failed for user ${profile.id.slice(0, 8)}... origin=${getSafeEndpointOrigin(sub.endpoint)}: ${pushResult.message}`
+                );
                 result.errors.push(`Push send error: ${pushResult.message}`);
-                sendErrors.push(pushResult.message);
+                sendErrors.push(`${getSafeEndpointOrigin(sub.endpoint)}: ${pushResult.message}`);
               }
             }
 

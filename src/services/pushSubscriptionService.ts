@@ -516,6 +516,8 @@ export async function getPushSubscriptionStatus(): Promise<PushSubscriptionStatu
 export interface PushNotificationDiagnostics {
   serviceWorkerStatus: 'unsupported' | 'not_registered' | 'installing' | 'waiting' | 'active';
   subscriptionState: 'active' | 'missing' | 'invalid';
+  cloudSyncStatus: 'synced' | 'not_synced' | 'offline_or_error' | 'no_device_subscription';
+  deviceCountForUser: number | null;
   lastSubscriptionUpdatedAt: string | null;
   lastSuccessfulPushAt: string | null;
   lastDeliveryStatus: 'pending' | 'sent' | 'failed' | null;
@@ -532,6 +534,7 @@ export async function getPushNotificationDiagnostics(
 ): Promise<PushNotificationDiagnostics> {
   let serviceWorkerStatus: PushNotificationDiagnostics['serviceWorkerStatus'] = 'unsupported';
   let subscriptionState: PushNotificationDiagnostics['subscriptionState'] = 'missing';
+  let currentEndpoint: string | null = null;
 
   if (typeof window !== 'undefined' && 'serviceWorker' in navigator) {
     const reg = await getReadyServiceWorkerRegistration();
@@ -558,8 +561,12 @@ export async function getPushNotificationDiagnostics(
             const expected = urlBase64ToUint8Array(VAPID_PUBLIC_KEY);
             const matches = uint8ArraysEqual(new Uint8Array(sub.options.applicationServerKey), expected);
             subscriptionState = matches ? 'active' : 'invalid';
+            if (matches) {
+              currentEndpoint = serialized.endpoint;
+            }
           } else {
             subscriptionState = 'active';
+            currentEndpoint = serialized.endpoint;
           }
         }
       } catch {
@@ -568,6 +575,9 @@ export async function getPushNotificationDiagnostics(
     }
   }
 
+  let cloudSyncStatus: PushNotificationDiagnostics['cloudSyncStatus'] =
+    currentEndpoint ? 'offline_or_error' : 'no_device_subscription';
+  let deviceCountForUser: number | null = null;
   let lastSubscriptionUpdatedAt: string | null = null;
   let lastSuccessfulPushAt: string | null = null;
   let lastDeliveryStatus: PushNotificationDiagnostics['lastDeliveryStatus'] = null;
@@ -577,14 +587,12 @@ export async function getPushNotificationDiagnostics(
 
   if (isSupabaseConfigured && userId && isValidUuid(userId)) {
     try {
-      const [subRes, latestDeliveryRes, lastSentRes, latestErrorRes] = await Promise.all([
+      const [allSubsRes, latestDeliveryRes, lastSentRes, latestErrorRes] = await Promise.all([
         supabase
           .from('push_subscriptions')
-          .select('updated_at')
+          .select('endpoint, updated_at')
           .eq('user_id', userId)
-          .order('updated_at', { ascending: false })
-          .limit(1)
-          .maybeSingle(),
+          .order('updated_at', { ascending: false }),
         supabase
           .from('notification_deliveries')
           .select('status, sent_at, claimed_at')
@@ -612,9 +620,25 @@ export async function getPushNotificationDiagnostics(
           .maybeSingle(),
       ]);
 
-      if (!subRes.error && subRes.data) {
-        lastSubscriptionUpdatedAt = subRes.data.updated_at;
+      if (!allSubsRes.error && allSubsRes.data) {
+        deviceCountForUser = allSubsRes.data.length;
+        if (currentEndpoint) {
+          const thisDeviceRow = allSubsRes.data.find((r) => r.endpoint === currentEndpoint);
+          if (thisDeviceRow) {
+            cloudSyncStatus = 'synced';
+            lastSubscriptionUpdatedAt = thisDeviceRow.updated_at;
+          } else {
+            cloudSyncStatus = 'not_synced';
+            lastSubscriptionUpdatedAt = allSubsRes.data[0]?.updated_at ?? null;
+          }
+        } else {
+          cloudSyncStatus = 'no_device_subscription';
+          lastSubscriptionUpdatedAt = allSubsRes.data[0]?.updated_at ?? null;
+        }
+      } else if (allSubsRes.error && currentEndpoint) {
+        cloudSyncStatus = 'offline_or_error';
       }
+
       if (!latestDeliveryRes.error && latestDeliveryRes.data) {
         lastDeliveryStatus = latestDeliveryRes.data.status;
         lastDeliveryAt = latestDeliveryRes.data.sent_at || latestDeliveryRes.data.claimed_at;
@@ -628,12 +652,17 @@ export async function getPushNotificationDiagnostics(
       }
     } catch (err) {
       console.warn('ClassMate: Failed to load push diagnostics:', err);
+      if (currentEndpoint) {
+        cloudSyncStatus = 'offline_or_error';
+      }
     }
   }
 
   return {
     serviceWorkerStatus,
     subscriptionState,
+    cloudSyncStatus,
+    deviceCountForUser,
     lastSubscriptionUpdatedAt,
     lastSuccessfulPushAt,
     lastDeliveryStatus,
