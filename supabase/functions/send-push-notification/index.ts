@@ -85,6 +85,17 @@ function getSafeEndpointOrigin(endpoint: string): string {
   }
 }
 
+async function hashEndpoint(endpoint: string): Promise<string> {
+  const data = new TextEncoder().encode(endpoint);
+  const digest = await crypto.subtle.digest("SHA-256", data);
+  const bytes = new Uint8Array(digest);
+  let hex = "";
+  for (let i = 0; i < 6; i++) {
+    hex += bytes[i].toString(16).padStart(2, "0");
+  }
+  return hex;
+}
+
 // ---------------------------------------------------------------------------
 // Deno.serve — Edge Function entry point
 // ---------------------------------------------------------------------------
@@ -178,6 +189,13 @@ Deno.serve(async (req: Request) => {
       let sent = 0;
       let expired = 0;
       const errors: string[] = [];
+      const deviceResults: Array<{
+        endpointHash: string;
+        origin: string;
+        status: "sent" | "expired" | "error";
+        retained: boolean;
+        message?: string;
+      }> = [];
       const payload = {
         title: "ClassMate — Test Notification",
         body: "Push notifications are working on this device.",
@@ -185,9 +203,24 @@ Deno.serve(async (req: Request) => {
         tag: `classmate-test-${Date.now()}`,
       };
 
+      const callerDeviceHash =
+        typeof requestBody?.currentEndpointHash === "string"
+          ? requestBody.currentEndpointHash
+          : null;
+      if (callerDeviceHash) {
+        console.log(
+          `[send-push-notification] Test push caller browser endpoint hash: ${callerDeviceHash}`
+        );
+      }
+
       for (const sub of (subs as PushSubscriptionRow[])) {
+        const endpointHash = await hashEndpoint(sub.endpoint || sub.id);
+        const origin = getSafeEndpointOrigin(sub.endpoint);
+
         if (!sub.subscription_json?.endpoint || !sub.subscription_json?.keys) {
-          errors.push(`Invalid subscription JSON for subscription ${sub.id.slice(0, 8)}...`);
+          const msg = `Invalid subscription JSON (hash=${endpointHash})`;
+          errors.push(msg);
+          deviceResults.push({ endpointHash, origin, status: "error", retained: true, message: msg });
           continue;
         }
 
@@ -202,18 +235,25 @@ Deno.serve(async (req: Request) => {
         if (pushResult.status === "sent") {
           sent++;
           console.log(
-            `[send-push-notification] Test push sent to user ${authUser.id.slice(0, 8)}... origin=${getSafeEndpointOrigin(sub.endpoint)}`
+            `[send-push-notification] Test push device hash=${endpointHash} origin=${origin} status=sent retained=true`
           );
+          deviceResults.push({ endpointHash, origin, status: "sent", retained: true });
         } else if (pushResult.status === "expired") {
           expired++;
           await supabaseAdmin.from("push_subscriptions").delete().eq("id", sub.id);
-          errors.push(`Expired (${getSafeEndpointOrigin(sub.endpoint)}): HTTP 410/404 — removed stale subscription.`);
+          const msg = `Expired (hash=${endpointHash}, origin=${origin}): HTTP 410/404 — deleted`;
+          console.warn(`[send-push-notification] Test push device ${msg}`);
+          errors.push(msg);
+          deviceResults.push({ endpointHash, origin, status: "expired", retained: false, message: msg });
         } else {
-          errors.push(`${getSafeEndpointOrigin(sub.endpoint)}: ${pushResult.message}`);
+          const msg = `Error (hash=${endpointHash}, origin=${origin}): ${pushResult.message}`;
+          console.error(`[send-push-notification] Test push device ${msg} retained=true`);
+          errors.push(msg);
+          deviceResults.push({ endpointHash, origin, status: "error", retained: true, message: pushResult.message });
         }
       }
 
-      return jsonResponse({ sent, total: subs.length, expired, errors });
+      return jsonResponse({ sent, total: subs.length, expired, errors, deviceResults });
     }
 
     // ── CORRECTION 2: Scheduler authentication ──────────────────────────────

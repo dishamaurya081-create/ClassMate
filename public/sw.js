@@ -61,7 +61,7 @@ self.addEventListener('push', (event) => {
     icon: '/pwa-192x192.png',
     badge: '/pwa-192x192.png',
     tag: data.tag || `classmate-push-${Date.now()}`,
-    renotify: Boolean(data.tag),
+    renotify: false,
     data: {
       url: data.url || '/',
     },

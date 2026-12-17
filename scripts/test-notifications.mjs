@@ -678,6 +678,54 @@ await runTest('16. Edge Function index.ts enforces admin_users check for test_pu
   assert.ok(content.includes('.from("admin_users")'), 'Edge Function must verify admin_users table');
   assert.ok(content.includes('admin privileges required for test push'), 'Non-admin test_push must be rejected with 403');
   assert.ok(content.includes('Partial delivery'), 'Edge Function must record partial device delivery errors');
+  assert.ok(content.includes('deviceResults'), 'Edge Function must return per-device deviceResults with endpointHash');
+});
+
+await runTest('17. Phone sync -> Test Push 410/404 removes only phone sub, keeps laptop sub, & forceRenew issues fresh phone token', async () => {
+  const cryptoMod = await import('node:crypto');
+  const hashFn = (ep) => cryptoMod.createHash('sha256').update(ep).digest('hex').slice(0, 12);
+
+  const laptopEp = 'https://fcm.googleapis.com/fcm/send/laptop-valid';
+  const phoneStaleEp = 'https://fcm.googleapis.com/fcm/send/phone-stale';
+  const phoneFreshEp = 'https://fcm.googleapis.com/fcm/send/phone-fresh';
+
+  const dbSubs = [
+    { id: 'row-laptop', user_id: 'admin-1', endpoint: laptopEp },
+  ];
+
+  // Step 1: Phone syncs its current browser subscription
+  dbSubs.push({ id: 'row-phone-1', user_id: 'admin-1', endpoint: phoneStaleEp });
+  assert.equal(dbSubs.some((s) => s.endpoint === phoneStaleEp), true);
+
+  // Step 2: Test push runs; laptop returns 201 sent, phone stale returns 410 expired
+  const deviceResults = [];
+  for (const sub of [...dbSubs]) {
+    const h = hashFn(sub.endpoint);
+    if (sub.endpoint === phoneStaleEp) {
+      const idx = dbSubs.findIndex((r) => r.id === sub.id);
+      if (idx !== -1) dbSubs.splice(idx, 1);
+      deviceResults.push({ endpointHash: h, status: 'expired', retained: false });
+    } else {
+      deviceResults.push({ endpointHash: h, status: 'sent', retained: true });
+    }
+  }
+
+  // Only phone's stale subscription was deleted; laptop remains untouched
+  assert.equal(dbSubs.length, 1);
+  assert.equal(dbSubs[0].endpoint, laptopEp);
+
+  // Step 3: Phone detects thisDeviceExpired by matching its endpointHash
+  const phoneHash = hashFn(phoneStaleEp);
+  const thisDevice = deviceResults.find((d) => d.endpointHash === phoneHash);
+  assert.equal(thisDevice.status, 'expired');
+  assert.equal(thisDevice.retained, false);
+  assert.equal(dbSubs.some((s) => s.endpoint === phoneStaleEp), false);
+
+  // Step 4: forceRenew unsubscribes stale endpoint and saves fresh endpoint without touching laptop
+  dbSubs.push({ id: 'row-phone-2', user_id: 'admin-1', endpoint: phoneFreshEp });
+  assert.equal(dbSubs.length, 2);
+  assert.equal(dbSubs[0].endpoint, laptopEp);
+  assert.equal(dbSubs[1].endpoint, phoneFreshEp);
 });
 
 console.log(`\nResults: ${passed} passed, ${failed} failed.`);

@@ -129,6 +129,7 @@ export const Settings: React.FC<SettingsProps> = ({
   const [testPushResult, setTestPushResult] = useState<{
     type: 'success' | 'error';
     message: string;
+    thisDeviceExpired?: boolean;
   } | null>(null);
 
   const loadDiagnostics = React.useCallback(async () => {
@@ -258,6 +259,7 @@ export const Settings: React.FC<SettingsProps> = ({
       setTestPushResult({
         type: res.success ? 'success' : 'error',
         message: res.message,
+        thisDeviceExpired: res.thisDeviceExpired,
       });
       await loadDiagnostics();
     } finally {
@@ -265,15 +267,18 @@ export const Settings: React.FC<SettingsProps> = ({
     }
   };
 
-  const handleRepairDevice = async () => {
+  const handleRepairDevice = async (forceRenew = false) => {
     if (!user) return;
     setIsLoadingDiagnostics(true);
     try {
-      const res = await repairCurrentDevicePushSubscription(user.id);
+      const res = await repairCurrentDevicePushSubscription(user.id, { forceRenew });
       setPushFeedback({
         type: res.success ? 'success' : 'warning',
         message: res.message,
       });
+      if (res.success) {
+        setTestPushResult(null);
+      }
       const ps = await getPushSubscriptionStatus();
       setPushStatus(ps);
       await loadDiagnostics();
@@ -958,7 +963,7 @@ export const Settings: React.FC<SettingsProps> = ({
             <div>
               <strong>Push Subscription:</strong>{' '}
               {diagnostics?.subscriptionState === 'active'
-                ? 'Active'
+                ? `Active${diagnostics.currentEndpointHash ? ` (Device ID: ${diagnostics.currentEndpointHash})` : ''}`
                 : diagnostics?.subscriptionState === 'invalid'
                 ? 'Invalid (needs repair)'
                 : pushStatus === 'subscribed'
@@ -1033,15 +1038,32 @@ export const Settings: React.FC<SettingsProps> = ({
                 id="btn-repair-device-push"
                 type="button"
                 className="btn btn-primary btn-sm"
-                onClick={handleRepairDevice}
+                onClick={() => handleRepairDevice(Boolean(testPushResult?.thisDeviceExpired))}
                 disabled={isLoadingDiagnostics}
               >
                 <RotateCcwIcon size={14} />
                 <span>
-                  {diagnostics?.cloudSyncStatus === 'not_synced'
+                  {testPushResult?.thisDeviceExpired
+                    ? 'Re-subscribe This Device'
+                    : diagnostics?.cloudSyncStatus === 'not_synced'
                     ? 'Sync This Device'
                     : 'Repair This Device'}
                 </span>
+              </button>
+            )}
+
+            {permissionState === 'granted' &&
+              diagnostics?.subscriptionState === 'active' &&
+              diagnostics?.cloudSyncStatus === 'synced' && (
+              <button
+                id="btn-renew-device-push"
+                type="button"
+                className="btn btn-secondary btn-sm"
+                onClick={() => handleRepairDevice(true)}
+                disabled={isLoadingDiagnostics}
+              >
+                <RotateCcwIcon size={14} />
+                <span>Refresh Token</span>
               </button>
             )}
 

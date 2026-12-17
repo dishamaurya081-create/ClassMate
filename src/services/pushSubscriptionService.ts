@@ -78,6 +78,25 @@ function formatSafeEndpointHost(endpoint: string): string {
   }
 }
 
+/**
+ * Computes a short, non-reversible SHA-256 hash (12 hex chars) of a push endpoint
+ * for safe device-level diagnostics without exposing the secret endpoint URL.
+ */
+export async function hashEndpoint(endpoint: string): Promise<string> {
+  if (!endpoint) return '';
+  if (typeof crypto !== 'undefined' && crypto.subtle) {
+    const data = new TextEncoder().encode(endpoint);
+    const digest = await crypto.subtle.digest('SHA-256', data);
+    const bytes = new Uint8Array(digest);
+    let hex = '';
+    for (let i = 0; i < 6; i++) {
+      hex += bytes[i].toString(16).padStart(2, '0');
+    }
+    return hex;
+  }
+  return `len-${endpoint.length}`;
+}
+
 // ---------------------------------------------------------------------------
 // Support checks
 // ---------------------------------------------------------------------------
@@ -516,6 +535,7 @@ export async function getPushSubscriptionStatus(): Promise<PushSubscriptionStatu
 export interface PushNotificationDiagnostics {
   serviceWorkerStatus: 'unsupported' | 'not_registered' | 'installing' | 'waiting' | 'active';
   subscriptionState: 'active' | 'missing' | 'invalid';
+  currentEndpointHash: string | null;
   cloudSyncStatus: 'synced' | 'not_synced' | 'offline_or_error' | 'no_device_subscription';
   deviceCountForUser: number | null;
   lastSubscriptionUpdatedAt: string | null;
@@ -657,9 +677,12 @@ export async function getPushNotificationDiagnostics(
     }
   }
 
+  const currentEndpointHash = currentEndpoint ? await hashEndpoint(currentEndpoint) : null;
+
   return {
     serviceWorkerStatus,
     subscriptionState,
+    currentEndpointHash,
     cloudSyncStatus,
     deviceCountForUser,
     lastSubscriptionUpdatedAt,
@@ -671,6 +694,14 @@ export async function getPushNotificationDiagnostics(
   };
 }
 
+export interface TestPushDeviceResult {
+  endpointHash: string;
+  origin: string;
+  status: 'sent' | 'expired' | 'error';
+  retained: boolean;
+  message?: string;
+}
+
 /**
  * Triggers a real Web Push test notification for the currently authenticated user
  * via the existing send-push-notification Edge Function.
@@ -679,6 +710,8 @@ export async function getPushNotificationDiagnostics(
 export async function sendTestPushNotification(): Promise<{
   success: boolean;
   message: string;
+  thisDeviceExpired?: boolean;
+  deviceResults?: TestPushDeviceResult[];
 }> {
   if (!isSupabaseConfigured) {
     return { success: false, message: 'Supabase is not configured.' };
@@ -694,8 +727,13 @@ export async function sendTestPushNotification(): Promise<{
       };
     }
 
+    const currentSub = await getCurrentPushSubscription();
+    const currentEndpointHash = currentSub?.endpoint
+      ? await hashEndpoint(currentSub.endpoint)
+      : null;
+
     const { data, error } = await supabase.functions.invoke('send-push-notification', {
-      body: { mode: 'test_push' },
+      body: { mode: 'test_push', currentEndpointHash },
       headers: {
         Authorization: `Bearer ${accessToken}`,
       },
@@ -720,10 +758,31 @@ export async function sendTestPushNotification(): Promise<{
     const sent = Number(data?.sent ?? 0);
     const total = Number(data?.total ?? sent);
     const errors: string[] = Array.isArray(data?.errors) ? data.errors : [];
+    const deviceResults: TestPushDeviceResult[] = Array.isArray(data?.deviceResults)
+      ? data.deviceResults
+      : [];
+
+    const thisDeviceResult = currentEndpointHash
+      ? deviceResults.find((d) => d.endpointHash === currentEndpointHash)
+      : undefined;
+    const thisDeviceExpired = thisDeviceResult?.status === 'expired';
+
+    if (thisDeviceExpired) {
+      return {
+        success: false,
+        thisDeviceExpired: true,
+        deviceResults,
+        message:
+          `This device's push subscription (hash ${currentEndpointHash}) was rejected by the push service (HTTP 410/404) and removed. ` +
+          `${sent > 0 ? `(${sent} other device(s) succeeded.) ` : ''}` +
+          `Tap "Re-subscribe This Device" to generate a fresh push token.`,
+      };
+    }
 
     if (sent > 0 && errors.length === 0) {
       return {
         success: true,
+        deviceResults,
         message: `Test notification sent via push service to ${sent} of ${total} device(s).`,
       };
     }
@@ -731,12 +790,14 @@ export async function sendTestPushNotification(): Promise<{
     if (sent > 0 && errors.length > 0) {
       return {
         success: false,
+        deviceResults,
         message: `Partial delivery: sent to ${sent} of ${total} device(s). Failed: ${errors.join('; ')}`,
       };
     }
 
     return {
       success: false,
+      deviceResults,
       message: errors.join('; ') || data?.message || 'No active push subscriptions found for your account.',
     };
   } catch (err: unknown) {
@@ -747,9 +808,12 @@ export async function sendTestPushNotification(): Promise<{
 
 /**
  * Safely repairs only the current device's push subscription without touching other devices.
+ * When forceRenew is true, unsubscribes the existing browser PushSubscription first so FCM
+ * issues a brand-new endpoint.
  */
 export async function repairCurrentDevicePushSubscription(
-  userId: string
+  userId: string,
+  options?: { forceRenew?: boolean }
 ): Promise<{ success: boolean; message: string }> {
   if (!isWebPushSupported()) {
     return { success: false, message: 'Web Push is not supported on this browser.' };
@@ -774,14 +838,14 @@ export async function repairCurrentDevicePushSubscription(
           ? uint8ArraysEqual(new Uint8Array(existingKeyBuf), expectedKey)
           : true;
 
-      if (serialized && keyMatches) {
+      if (!options?.forceRenew && serialized && keyMatches) {
         const syncRes = await savePushSubscriptionToSupabase(userId, serialized);
         return syncRes.success
           ? { success: true, message: 'Existing device subscription synced to your account.' }
           : syncRes;
       }
 
-      // Replace only this device's invalid/mismatched subscription
+      // Replace only this device's stale/mismatched/expired subscription
       await deletePushSubscriptionFromSupabase(userId, existing.endpoint);
       await existing.unsubscribe();
     }
@@ -796,7 +860,12 @@ export async function repairCurrentDevicePushSubscription(
       return saveRes;
     }
 
-    return { success: true, message: 'Device push subscription repaired and synced.' };
+    return {
+      success: true,
+      message: options?.forceRenew
+        ? 'Fresh push subscription created and synced for this device.'
+        : 'Device push subscription repaired and synced.',
+    };
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : 'Unknown error';
     return { success: false, message: `Repair failed: ${msg}` };
