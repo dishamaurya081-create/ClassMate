@@ -129,7 +129,14 @@ export const Settings: React.FC<SettingsProps> = ({
   const [testPushResult, setTestPushResult] = useState<{
     type: 'success' | 'error';
     message: string;
+    traceId?: string;
     thisDeviceExpired?: boolean;
+  } | null>(null);
+  const [swTraceStatus, setSwTraceStatus] = useState<{
+    traceId: string | null;
+    pushReceivedAt: string | null;
+    shownOk: boolean | null;
+    shownError: string | null;
   } | null>(null);
 
   const loadDiagnostics = React.useCallback(async () => {
@@ -250,15 +257,50 @@ export const Settings: React.FC<SettingsProps> = ({
     }
   };
 
+  React.useEffect(() => {
+    if (typeof BroadcastChannel === 'undefined') return;
+    const ch = new BroadcastChannel('classmate-push-diagnostics');
+    ch.onmessage = (event: MessageEvent) => {
+      const msg = event.data as {
+        type?: string;
+        traceId?: string | null;
+        ok?: boolean;
+        error?: string;
+        timestamp?: string;
+      };
+      if (!msg || !msg.type) return;
+      if (msg.type === 'SW_PUSH_RECEIVED') {
+        setSwTraceStatus((prev) => ({
+          traceId: msg.traceId ?? prev?.traceId ?? null,
+          pushReceivedAt: msg.timestamp ?? new Date().toISOString(),
+          shownOk: prev && prev.traceId === msg.traceId ? prev.shownOk : null,
+          shownError: prev && prev.traceId === msg.traceId ? prev.shownError : null,
+        }));
+      } else if (msg.type === 'SW_NOTIFICATION_SHOWN') {
+        setSwTraceStatus((prev) => ({
+          traceId: msg.traceId ?? prev?.traceId ?? null,
+          pushReceivedAt: prev?.pushReceivedAt ?? msg.timestamp ?? new Date().toISOString(),
+          shownOk: Boolean(msg.ok),
+          shownError: msg.error ?? null,
+        }));
+      }
+    };
+    return () => {
+      ch.close();
+    };
+  }, []);
+
   const handleSendTestPush = async () => {
     if (!isAdmin || !user) return;
     setIsSendingTestPush(true);
     setTestPushResult(null);
+    setSwTraceStatus(null);
     try {
       const res = await sendTestPushNotification();
       setTestPushResult({
         type: res.success ? 'success' : 'error',
         message: res.message,
+        traceId: res.traceId,
         thisDeviceExpired: res.thisDeviceExpired,
       });
       await loadDiagnostics();
@@ -1086,7 +1128,17 @@ export const Settings: React.FC<SettingsProps> = ({
               }`}
               style={{ marginTop: '0.75rem' }}
             >
-              {testPushResult.message}
+              <div>{testPushResult.message}</div>
+              <div style={{ marginTop: '0.35rem', fontSize: '0.78rem', opacity: 0.9 }}>
+                <strong>This Device Service Worker:</strong>{' '}
+                {swTraceStatus && (!testPushResult.traceId || swTraceStatus.traceId === testPushResult.traceId)
+                  ? swTraceStatus.shownOk === true
+                    ? `Push received & showNotification() succeeded (${new Date(swTraceStatus.pushReceivedAt || '').toLocaleTimeString()}).`
+                    : swTraceStatus.shownOk === false
+                    ? `Push received, but showNotification() failed: ${swTraceStatus.shownError}`
+                    : 'Push event received by service worker…'
+                  : 'Push event not yet observed on this device (FCM delivery may still be in flight, or this device endpoint failed/was not targeted).'}
+              </div>
             </div>
           )}
         </div>

@@ -728,5 +728,67 @@ await runTest('17. Phone sync -> Test Push 410/404 removes only phone sub, keeps
   assert.equal(dbSubs[1].endpoint, phoneFreshEp);
 });
 
+await runTest('18. Service worker broadcasts SW_PUSH_RECEIVED & SW_NOTIFICATION_SHOWN (including showNotification errors) with traceId', async () => {
+  const swPath = path.resolve(process.cwd(), 'public', 'sw.js');
+  const swCode = fs.readFileSync(swPath, 'utf8');
+
+  const broadcasts = [];
+  class MockBroadcastChannel {
+    constructor(name) {
+      this.name = name;
+    }
+    postMessage(msg) {
+      broadcasts.push(msg);
+    }
+    close() {}
+  }
+
+  let shouldFailShow = false;
+  const listeners = new Map();
+  const mockSelf = {
+    location: { origin: 'https://classmate-web.vercel.app' },
+    skipWaiting: () => {},
+    addEventListener: (type, fn) => listeners.set(type, fn),
+    registration: {
+      showNotification: async () => {
+        if (shouldFailShow) throw new Error('Permission revoked at OS level');
+      },
+    },
+    clients: {
+      claim: async () => {},
+      matchAll: async () => [],
+      openWindow: async () => {},
+    },
+  };
+
+  vm.runInNewContext(swCode, { self: mockSelf, URL, console, BroadcastChannel: MockBroadcastChannel });
+
+  const pushHandler = listeners.get('push');
+  let p1 = null;
+  pushHandler({
+    data: { json: () => ({ title: 'Test', body: 'Body', traceId: 'trace-abc-123' }) },
+    waitUntil: (p) => { p1 = p; },
+  });
+  await p1;
+
+  assert.equal(broadcasts[0].type, 'SW_PUSH_RECEIVED');
+  assert.equal(broadcasts[0].traceId, 'trace-abc-123');
+  assert.equal(broadcasts[1].type, 'SW_NOTIFICATION_SHOWN');
+  assert.equal(broadcasts[1].ok, true);
+  assert.equal(broadcasts[1].traceId, 'trace-abc-123');
+
+  shouldFailShow = true;
+  let p2 = null;
+  pushHandler({
+    data: { json: () => ({ title: 'Test', body: 'Body', traceId: 'trace-err-456' }) },
+    waitUntil: (p) => { p2 = p; },
+  });
+  await p2;
+
+  const errMsg = broadcasts.find((b) => b.traceId === 'trace-err-456' && b.type === 'SW_NOTIFICATION_SHOWN');
+  assert.equal(errMsg.ok, false);
+  assert.match(errMsg.error, /Permission revoked/);
+});
+
 console.log(`\nResults: ${passed} passed, ${failed} failed.`);
 if (failed > 0) process.exit(1);

@@ -166,7 +166,12 @@ Deno.serve(async (req: Request) => {
         return jsonResponse({ error: "Forbidden: admin privileges required for test push" }, 403);
       }
 
-      console.log(`[send-push-notification] Test push requested by admin ${authUser.id.slice(0, 8)}...`);
+      const traceId =
+        typeof requestBody?.traceId === "string" && requestBody.traceId.trim()
+          ? requestBody.traceId.trim().slice(0, 64)
+          : `trace-${Date.now()}`;
+
+      console.log(`[send-push-notification] [${traceId}] Test push requested by admin ${authUser.id.slice(0, 8)}...`);
 
       const { data: subs, error: subErr } = await supabaseAdmin
         .from("push_subscriptions")
@@ -174,15 +179,18 @@ Deno.serve(async (req: Request) => {
         .eq("user_id", authUser.id);
 
       if (subErr) {
-        console.error("[send-push-notification] Test push subscription fetch failed:", subErr.message);
-        return jsonResponse({ error: `Subscription fetch failed: ${subErr.message}` }, 500);
+        console.error(`[send-push-notification] [${traceId}] Test push subscription fetch failed:`, subErr.message);
+        return jsonResponse({ error: `Subscription fetch failed: ${subErr.message}`, traceId }, 500);
       }
 
       if (!subs || subs.length === 0) {
         return jsonResponse({
+          traceId,
           sent: 0,
+          total: 0,
           expired: 0,
           errors: ["No active push subscriptions found for your account. Enable push notifications on this device first."],
+          deviceResults: [],
         });
       }
 
@@ -200,7 +208,8 @@ Deno.serve(async (req: Request) => {
         title: "ClassMate — Test Notification",
         body: "Push notifications are working on this device.",
         url: "/",
-        tag: `classmate-test-${Date.now()}`,
+        tag: `classmate-test-${traceId}`,
+        traceId,
       };
 
       const callerDeviceHash =
@@ -209,7 +218,7 @@ Deno.serve(async (req: Request) => {
           : null;
       if (callerDeviceHash) {
         console.log(
-          `[send-push-notification] Test push caller browser endpoint hash: ${callerDeviceHash}`
+          `[send-push-notification] [${traceId}] Test push caller browser endpoint hash: ${callerDeviceHash}`
         );
       }
 
@@ -235,25 +244,25 @@ Deno.serve(async (req: Request) => {
         if (pushResult.status === "sent") {
           sent++;
           console.log(
-            `[send-push-notification] Test push device hash=${endpointHash} origin=${origin} status=sent retained=true`
+            `[send-push-notification] [${traceId}] Test push device hash=${endpointHash} origin=${origin} status=sent retained=true`
           );
           deviceResults.push({ endpointHash, origin, status: "sent", retained: true });
         } else if (pushResult.status === "expired") {
           expired++;
           await supabaseAdmin.from("push_subscriptions").delete().eq("id", sub.id);
           const msg = `Expired (hash=${endpointHash}, origin=${origin}): HTTP 410/404 — deleted`;
-          console.warn(`[send-push-notification] Test push device ${msg}`);
+          console.warn(`[send-push-notification] [${traceId}] Test push device ${msg}`);
           errors.push(msg);
           deviceResults.push({ endpointHash, origin, status: "expired", retained: false, message: msg });
         } else {
           const msg = `Error (hash=${endpointHash}, origin=${origin}): ${pushResult.message}`;
-          console.error(`[send-push-notification] Test push device ${msg} retained=true`);
+          console.error(`[send-push-notification] [${traceId}] Test push device ${msg} retained=true`);
           errors.push(msg);
           deviceResults.push({ endpointHash, origin, status: "error", retained: true, message: pushResult.message });
         }
       }
 
-      return jsonResponse({ sent, total: subs.length, expired, errors, deviceResults });
+      return jsonResponse({ traceId, sent, total: subs.length, expired, errors, deviceResults });
     }
 
     // ── CORRECTION 2: Scheduler authentication ──────────────────────────────

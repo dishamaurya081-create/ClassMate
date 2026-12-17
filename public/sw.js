@@ -3,6 +3,19 @@
 // This file must NOT contain any secrets, VAPID private keys, or hard-coded timetable data.
 
 const CLASSMATE_APP_URL = self.location.origin;
+const DIAGNOSTICS_CHANNEL = 'classmate-push-diagnostics';
+
+function broadcastDiagnostic(message) {
+  try {
+    if (typeof BroadcastChannel !== 'undefined') {
+      const ch = new BroadcastChannel(DIAGNOSTICS_CHANNEL);
+      ch.postMessage(message);
+      ch.close();
+    }
+  } catch {
+    // Ignore BroadcastChannel errors
+  }
+}
 
 // ---------------------------------------------------------------------------
 // Install — activate immediately so the SW takes over without waiting
@@ -56,22 +69,50 @@ self.addEventListener('push', (event) => {
   }
 
   const title = data.title || 'ClassMate';
+  const traceId = data.traceId || null;
+  const tag = data.tag || `classmate-push-${Date.now()}`;
   const options = {
     body: data.body || 'You have a new reminder from ClassMate.',
     icon: '/pwa-192x192.png',
     badge: '/pwa-192x192.png',
-    tag: data.tag || `classmate-push-${Date.now()}`,
+    tag,
     renotify: false,
     data: {
       url: data.url || '/',
+      traceId,
     },
     requireInteraction: false,
   };
 
+  broadcastDiagnostic({
+    type: 'SW_PUSH_RECEIVED',
+    traceId,
+    tag,
+    timestamp: new Date().toISOString(),
+  });
+
   event.waitUntil(
-    self.registration.showNotification(title, options).catch((err) => {
-      console.error('[ClassMate SW] showNotification failed:', err);
-    })
+    self.registration
+      .showNotification(title, options)
+      .then(() => {
+        broadcastDiagnostic({
+          type: 'SW_NOTIFICATION_SHOWN',
+          traceId,
+          ok: true,
+          timestamp: new Date().toISOString(),
+        });
+      })
+      .catch((err) => {
+        const msg = err instanceof Error ? err.message : String(err);
+        console.error('[ClassMate SW] showNotification failed:', msg);
+        broadcastDiagnostic({
+          type: 'SW_NOTIFICATION_SHOWN',
+          traceId,
+          ok: false,
+          error: msg,
+          timestamp: new Date().toISOString(),
+        });
+      })
   );
 });
 

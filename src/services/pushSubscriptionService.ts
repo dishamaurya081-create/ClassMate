@@ -137,6 +137,7 @@ export async function registerServiceWorker(): Promise<ServiceWorkerRegistration
     const registration = await navigator.serviceWorker.register(SW_PATH, {
       scope: '/',
     });
+    registration.update().catch(() => {/* ignore background update check */});
     return registration;
   } catch (err) {
     console.warn('ClassMate: Service worker registration failed:', err);
@@ -710,6 +711,7 @@ export interface TestPushDeviceResult {
 export async function sendTestPushNotification(): Promise<{
   success: boolean;
   message: string;
+  traceId?: string;
   thisDeviceExpired?: boolean;
   deviceResults?: TestPushDeviceResult[];
 }> {
@@ -717,12 +719,15 @@ export async function sendTestPushNotification(): Promise<{
     return { success: false, message: 'Supabase is not configured.' };
   }
 
+  const traceId = `trace-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+
   try {
     const { data: sessionData, error: sessionError } = await supabase.auth.getSession();
     const accessToken = sessionData?.session?.access_token;
     if (sessionError || !accessToken) {
       return {
         success: false,
+        traceId,
         message: 'You must be signed in with a valid session to send a test push notification.',
       };
     }
@@ -733,7 +738,7 @@ export async function sendTestPushNotification(): Promise<{
       : null;
 
     const { data, error } = await supabase.functions.invoke('send-push-notification', {
-      body: { mode: 'test_push', currentEndpointHash },
+      body: { mode: 'test_push', traceId, currentEndpointHash },
       headers: {
         Authorization: `Bearer ${accessToken}`,
       },
@@ -752,7 +757,7 @@ export async function sendTestPushNotification(): Promise<{
           // Ignore non-JSON error body
         }
       }
-      return { success: false, message: detail };
+      return { success: false, traceId, message: detail };
     }
 
     const sent = Number(data?.sent ?? 0);
@@ -770,10 +775,11 @@ export async function sendTestPushNotification(): Promise<{
     if (thisDeviceExpired) {
       return {
         success: false,
+        traceId,
         thisDeviceExpired: true,
         deviceResults,
         message:
-          `This device's push subscription (hash ${currentEndpointHash}) was rejected by the push service (HTTP 410/404) and removed. ` +
+          `[${traceId}] This device's push subscription (hash ${currentEndpointHash}) was rejected by the push service (HTTP 410/404) and removed. ` +
           `${sent > 0 ? `(${sent} other device(s) succeeded.) ` : ''}` +
           `Tap "Re-subscribe This Device" to generate a fresh push token.`,
       };
@@ -782,27 +788,30 @@ export async function sendTestPushNotification(): Promise<{
     if (sent > 0 && errors.length === 0) {
       return {
         success: true,
+        traceId,
         deviceResults,
-        message: `Test notification sent via push service to ${sent} of ${total} device(s).`,
+        message: `[${traceId}] Push service accepted test notification for ${sent} of ${total} device(s).`,
       };
     }
 
     if (sent > 0 && errors.length > 0) {
       return {
         success: false,
+        traceId,
         deviceResults,
-        message: `Partial delivery: sent to ${sent} of ${total} device(s). Failed: ${errors.join('; ')}`,
+        message: `[${traceId}] Partial delivery: sent to ${sent} of ${total} device(s). Failed: ${errors.join('; ')}`,
       };
     }
 
     return {
       success: false,
+      traceId,
       deviceResults,
-      message: errors.join('; ') || data?.message || 'No active push subscriptions found for your account.',
+      message: `[${traceId}] ${errors.join('; ') || data?.message || 'No active push subscriptions found for your account.'}`,
     };
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : 'Unknown error';
-    return { success: false, message: `Test push failed: ${msg}` };
+    return { success: false, traceId, message: `[${traceId}] Test push failed: ${msg}` };
   }
 }
 
