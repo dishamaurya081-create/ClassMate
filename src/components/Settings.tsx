@@ -19,7 +19,7 @@ import {
   unsubscribeFromWebPush,
   savePushSubscriptionToSupabase,
   deletePushSubscriptionFromSupabase,
-  syncExistingPushSubscriptionToSupabase,
+  repairCurrentDevicePushSubscription,
   getPushNotificationDiagnostics,
   sendTestPushNotification,
   type PushNotificationDiagnostics,
@@ -265,21 +265,58 @@ export const Settings: React.FC<SettingsProps> = ({
     }
   };
 
-  const handleSyncDevice = async () => {
+  const handleRepairDevice = async () => {
     if (!user) return;
     setIsLoadingDiagnostics(true);
     try {
-      const res = await syncExistingPushSubscriptionToSupabase(user.id);
-      if (res.synced) {
-        setPushFeedback({ type: 'success', message: 'This device subscription is now synced to your account.' });
-      } else {
-        setPushFeedback({ type: 'warning', message: `Could not sync device subscription (${res.reason}).` });
-      }
+      const res = await repairCurrentDevicePushSubscription(user.id);
+      setPushFeedback({
+        type: res.success ? 'success' : 'warning',
+        message: res.message,
+      });
+      const ps = await getPushSubscriptionStatus();
+      setPushStatus(ps);
       await loadDiagnostics();
     } finally {
       setIsLoadingDiagnostics(false);
     }
   };
+
+  const getDiagnosticSummary = (): { ok: boolean; text: string } => {
+    if (!isWebPushSupported()) {
+      return { ok: false, text: 'Web Push is not supported in this browser.' };
+    }
+    if (permissionState === 'denied') {
+      return { ok: false, text: 'Browser notification permission is blocked. Allow notifications in Chrome site settings.' };
+    }
+    if (permissionState === 'default') {
+      return { ok: false, text: 'Notification permission has not been granted on this device yet.' };
+    }
+    if (!diagnostics) {
+      return { ok: true, text: 'Checking device status…' };
+    }
+    if (diagnostics.serviceWorkerStatus === 'not_registered' || diagnostics.serviceWorkerStatus === 'unsupported') {
+      return { ok: false, text: 'Service worker is not active on this device. Reload the app or tap Repair This Device.' };
+    }
+    if (diagnostics.subscriptionState === 'missing') {
+      return { ok: false, text: 'This device does not have a browser push subscription yet. Tap Enable Push Notifications above.' };
+    }
+    if (diagnostics.subscriptionState === 'invalid') {
+      return { ok: false, text: 'This device has an invalid or mismatched push subscription. Tap Repair This Device below.' };
+    }
+    if (diagnostics.cloudSyncStatus === 'not_synced') {
+      return { ok: false, text: 'Browser subscription exists, but is not saved in Supabase for this account. Tap Sync This Device below.' };
+    }
+    if (diagnostics.cloudSyncStatus === 'offline_or_error') {
+      return { ok: false, text: 'Could not verify cloud sync (offline or temporary error). Local subscription is preserved.' };
+    }
+    return {
+      ok: true,
+      text: `All checks pass on this device (${diagnostics.deviceCountForUser ?? 1} device(s) registered for this account).`,
+    };
+  };
+
+  const diagnosticSummary = getDiagnosticSummary();
 
 
   const applySettingChange = async (newSettings: UserSettings, message?: string) => {
@@ -966,6 +1003,12 @@ export const Settings: React.FC<SettingsProps> = ({
                 ? `${diagnostics.latestDeliveryError}${diagnostics.latestDeliveryErrorAt ? ` (${new Date(diagnostics.latestDeliveryErrorAt).toLocaleString()})` : ''}`
                 : 'None'}
             </div>
+            <div>
+              <strong>Diagnostic Result:</strong>{' '}
+              <span style={{ color: diagnosticSummary.ok ? 'var(--success, #16a34a)' : 'var(--warning, #d97706)' }}>
+                {diagnosticSummary.text}
+              </span>
+            </div>
           </div>
 
           <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
@@ -982,16 +1025,23 @@ export const Settings: React.FC<SettingsProps> = ({
               </button>
             )}
 
-            {diagnostics?.cloudSyncStatus === 'not_synced' && pushStatus === 'subscribed' && (
+            {permissionState === 'granted' &&
+              (diagnostics?.cloudSyncStatus === 'not_synced' ||
+                diagnostics?.subscriptionState === 'invalid' ||
+                diagnostics?.subscriptionState === 'missing') && (
               <button
-                id="btn-sync-device-push"
+                id="btn-repair-device-push"
                 type="button"
                 className="btn btn-primary btn-sm"
-                onClick={handleSyncDevice}
+                onClick={handleRepairDevice}
                 disabled={isLoadingDiagnostics}
               >
                 <RotateCcwIcon size={14} />
-                <span>Sync This Device</span>
+                <span>
+                  {diagnostics?.cloudSyncStatus === 'not_synced'
+                    ? 'Sync This Device'
+                    : 'Repair This Device'}
+                </span>
               </button>
             )}
 

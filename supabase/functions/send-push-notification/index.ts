@@ -207,13 +207,13 @@ Deno.serve(async (req: Request) => {
         } else if (pushResult.status === "expired") {
           expired++;
           await supabaseAdmin.from("push_subscriptions").delete().eq("id", sub.id);
-          errors.push("Push subscription expired (HTTP 410/404) — removed stale subscription. Please re-enable push.");
+          errors.push(`Expired (${getSafeEndpointOrigin(sub.endpoint)}): HTTP 410/404 — removed stale subscription.`);
         } else {
-          errors.push(pushResult.message);
+          errors.push(`${getSafeEndpointOrigin(sub.endpoint)}: ${pushResult.message}`);
         }
       }
 
-      return jsonResponse({ sent, expired, errors });
+      return jsonResponse({ sent, total: subs.length, expired, errors });
     }
 
     // ── CORRECTION 2: Scheduler authentication ──────────────────────────────
@@ -602,7 +602,7 @@ Deno.serve(async (req: Request) => {
             };
 
             // f. Send to all subscribed devices for this student
-            let sentToAnyDevice = false;
+            let sentDeviceCount = 0;
             const sendErrors: string[] = [];
 
             for (const sub of (subscriptions as PushSubscriptionRow[])) {
@@ -621,7 +621,7 @@ Deno.serve(async (req: Request) => {
               );
 
               if (pushResult.status === "sent") {
-                sentToAnyDevice = true;
+                sentDeviceCount++;
                 console.log(
                   `[send-push-notification] Sent to user ${profile.id.slice(0, 8)}... class=${dueClass.id} origin=${getSafeEndpointOrigin(sub.endpoint)}`
                 );
@@ -648,13 +648,18 @@ Deno.serve(async (req: Request) => {
             }
 
             // g. Finalize delivery status based on send results
-            if (sentToAnyDevice) {
+            if (sentDeviceCount > 0) {
+              const partialError =
+                sendErrors.length > 0
+                  ? `Partial delivery (${sentDeviceCount}/${subscriptions.length} devices): ${sendErrors.join("; ")}`.slice(0, 500)
+                  : null;
+
               const { error: updateError } = await supabase
                 .from("notification_deliveries")
                 .update({
                   status: "sent",
                   sent_at: new Date().toISOString(),
-                  error: null,
+                  error: partialError,
                 })
                 .eq("id", activeClaimId);
 

@@ -613,7 +613,6 @@ export async function getPushNotificationDiagnostics(
           .from('notification_deliveries')
           .select('error, claimed_at')
           .eq('user_id', userId)
-          .eq('status', 'failed')
           .not('error', 'is', null)
           .order('claimed_at', { ascending: false })
           .limit(1)
@@ -719,23 +718,88 @@ export async function sendTestPushNotification(): Promise<{
     }
 
     const sent = Number(data?.sent ?? 0);
-    const expired = Number(data?.expired ?? 0);
+    const total = Number(data?.total ?? sent);
     const errors: string[] = Array.isArray(data?.errors) ? data.errors : [];
 
-    if (sent > 0) {
+    if (sent > 0 && errors.length === 0) {
       return {
         success: true,
-        message: `Test notification sent via push service to ${sent} device(s).${expired > 0 ? ` (${expired} expired subscription removed)` : ''}`,
+        message: `Test notification sent via push service to ${sent} of ${total} device(s).`,
+      };
+    }
+
+    if (sent > 0 && errors.length > 0) {
+      return {
+        success: false,
+        message: `Partial delivery: sent to ${sent} of ${total} device(s). Failed: ${errors.join('; ')}`,
       };
     }
 
     return {
       success: false,
-      message: errors[0] || data?.message || 'No active push subscriptions found for your account.',
+      message: errors.join('; ') || data?.message || 'No active push subscriptions found for your account.',
     };
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : 'Unknown error';
     return { success: false, message: `Test push failed: ${msg}` };
+  }
+}
+
+/**
+ * Safely repairs only the current device's push subscription without touching other devices.
+ */
+export async function repairCurrentDevicePushSubscription(
+  userId: string
+): Promise<{ success: boolean; message: string }> {
+  if (!isWebPushSupported()) {
+    return { success: false, message: 'Web Push is not supported on this browser.' };
+  }
+  if (Notification.permission !== 'granted') {
+    return { success: false, message: 'Notification permission must be granted first.' };
+  }
+
+  const registration = await getReadyServiceWorkerRegistration();
+  if (!registration) {
+    return { success: false, message: 'Service worker is not registered.' };
+  }
+
+  try {
+    const existing = await registration.pushManager.getSubscription();
+    if (existing) {
+      const serialized = serializePushSubscription(existing);
+      const expectedKey = isVapidConfigured() ? urlBase64ToUint8Array(VAPID_PUBLIC_KEY) : null;
+      const existingKeyBuf = existing.options?.applicationServerKey;
+      const keyMatches =
+        expectedKey && existingKeyBuf
+          ? uint8ArraysEqual(new Uint8Array(existingKeyBuf), expectedKey)
+          : true;
+
+      if (serialized && keyMatches) {
+        const syncRes = await savePushSubscriptionToSupabase(userId, serialized);
+        return syncRes.success
+          ? { success: true, message: 'Existing device subscription synced to your account.' }
+          : syncRes;
+      }
+
+      // Replace only this device's invalid/mismatched subscription
+      await deletePushSubscriptionFromSupabase(userId, existing.endpoint);
+      await existing.unsubscribe();
+    }
+
+    const subRes = await subscribeToWebPush();
+    if (!subRes.success || !subRes.subscription) {
+      return { success: false, message: subRes.message };
+    }
+
+    const saveRes = await savePushSubscriptionToSupabase(userId, subRes.subscription);
+    if (!saveRes.success) {
+      return saveRes;
+    }
+
+    return { success: true, message: 'Device push subscription repaired and synced.' };
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : 'Unknown error';
+    return { success: false, message: `Repair failed: ${msg}` };
   }
 }
 

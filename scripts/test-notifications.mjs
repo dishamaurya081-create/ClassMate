@@ -587,13 +587,14 @@ await runTest('13. Test Push is ADMIN-ONLY (403 for non-admin), targets only req
   assert.equal(failRes.errors[0], 'Push service HTTP 403: VAPID mismatch');
 });
 
-await runTest('14. Separate laptop & phone subscriptions for same account; expired phone sub does not delete laptop sub', () => {
+await runTest('14. Separate laptop & phone subscriptions for same account; partial failure is logged without deleting laptop sub', () => {
   const deliveries = new Map();
   const subs = [
     { id: 'sub-laptop', user_id: 'user-1', endpoint: 'https://fcm.googleapis.com/fcm/send/laptop' },
     { id: 'sub-phone', user_id: 'user-1', endpoint: 'https://fcm.googleapis.com/fcm/send/phone' },
   ];
 
+  // Case A: Phone returns 410/404 expired while laptop succeeds
   const res = runSchedulerCycle({
     profiles: [baseProfile],
     classes: [baseClass],
@@ -609,12 +610,33 @@ await runTest('14. Separate laptop & phone subscriptions for same account; expir
     },
   });
 
-  // Delivery succeeded via laptop
   assert.equal(res.sent, 1);
   assert.equal(deliveries.get('user-1|mon-1|2026-12-15|10').status, 'sent');
-  // Expired phone subscription removed, valid laptop subscription preserved
   assert.equal(subs.length, 1);
   assert.equal(subs[0].id, 'sub-laptop');
+
+  // Case B: Phone returns transient HTTP 503 while laptop succeeds -> phone sub is NOT deleted
+  const deliveries2 = new Map();
+  const subs2 = [
+    { id: 'sub-laptop', user_id: 'user-1', endpoint: 'https://fcm.googleapis.com/fcm/send/laptop' },
+    { id: 'sub-phone', user_id: 'user-1', endpoint: 'https://fcm.googleapis.com/fcm/send/phone' },
+  ];
+  const res2 = runSchedulerCycle({
+    profiles: [baseProfile],
+    classes: [baseClass],
+    events: [],
+    suspensions: [],
+    subscriptions: subs2,
+    deliveries: deliveries2,
+    todayDate: '2026-12-16',
+    currentMinutes: timeToMinutes('08:40'),
+    pushSender: (sub) => {
+      if (sub.id === 'sub-phone') return { status: 'error', message: 'Push service HTTP 503' };
+      return { status: 'sent' };
+    },
+  });
+  assert.equal(res2.sent, 1);
+  assert.equal(subs2.length, 2, 'Transient error must NOT delete phone subscription');
 });
 
 await runTest('15. Preference persistence, account switching, and subscription reuse', () => {
@@ -655,6 +677,7 @@ await runTest('16. Edge Function index.ts enforces admin_users check for test_pu
   assert.equal(providedTokenMatches.length, 1, 'providedToken should only be declared once');
   assert.ok(content.includes('.from("admin_users")'), 'Edge Function must verify admin_users table');
   assert.ok(content.includes('admin privileges required for test push'), 'Non-admin test_push must be rejected with 403');
+  assert.ok(content.includes('Partial delivery'), 'Edge Function must record partial device delivery errors');
 });
 
 console.log(`\nResults: ${passed} passed, ${failed} failed.`);
